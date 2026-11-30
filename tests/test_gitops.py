@@ -156,6 +156,32 @@ class TestRenderTask:
         with pytest.raises(GitopsError, match='TASK_IMAGE'):
             gitops.render_task(text, 'job-1', IMAGE, ['true'])
 
+    def test_multiline_header_stays_a_comment(self, template_text):
+        command = ['python', '-c', 'print(1)\nprint(2)']
+        rendered = gitops.render_task(template_text, 'n', IMAGE, command,
+                                      header=['Command: python -c "print(1)\nprint(2)"',
+                                              'second item'])
+        head = rendered.split('apiVersion:')[0].splitlines()
+        assert head and all(line.startswith('#') for line in head)
+        assert '# print(2)"' in head
+        assert _job_args(rendered) == command
+
+    @pytest.mark.parametrize('command', [
+        ['echo', 'TASK_NAME'],
+        ['echo', 'TASK_IMAGE', 'TASK_COMMAND'],
+    ])
+    def test_commands_holding_placeholder_words_stay_as_typed(self, template_text, command):
+        rendered = gitops.render_task(template_text, 'job-1', IMAGE, command,
+                                      header=['Command: ' + ' '.join(command)])
+        assert _job_args(rendered) == command
+        assert yaml.safe_load(rendered)['metadata']['name'] == 'job-1'
+
+    def test_refuses_a_placeholder_it_does_not_fill(self, template_text):
+        text = template_text.replace('restartPolicy: Never',
+                                     'restartPolicy: Never\n      hostname: TASK_COMMAND')
+        with pytest.raises(GitopsError, match="doesn't fill"):
+            gitops.render_task(text, 'n', IMAGE, ['x'])
+
     def test_refuses_an_empty_command(self, template_text):
         with pytest.raises(GitopsError, match='No command'):
             gitops.render_task(template_text, 'job-1', IMAGE, [])
@@ -305,9 +331,15 @@ class TestCommandLine:
          ['rdeploy', 'upgrade', 'staging', 'task']),
         (['rdeploy', 'cloudbuild', 'task', 'v1'],
          ['rdeploy', 'cloudbuild', 'task', 'v1']),
-        # Core flags before the command are skipped.
+        # Core flags before the command are skipped, with their values.
         (['rdeploy', '--echo', 'task', 'logs', 'staging', 'n'],
          ['rdeploy', '--echo', 'task.logs', 'staging', 'n']),
+        (['rdeploy', '-n', 'my-project', 'task', 'logs', 'staging', 'n'],
+         ['rdeploy', '-n', 'my-project', 'task.logs', 'staging', 'n']),
+        (['rdeploy', '-n', 'task', 'upgrade', 'staging'],
+         ['rdeploy', '-n', 'task', 'upgrade', 'staging']),
+        (['rdeploy', '--config', 'x.yaml', 'task', 'staging', '--', 'y'],
+         ['rdeploy', '--config', 'x.yaml', 'task.run', 'staging', '--', 'y']),
     ])
     def test_task_argv(self, argv, expected):
         assert task_argv(argv) == expected
@@ -331,6 +363,16 @@ class TestCommandLine:
 # Logs
 ######
 class TestLogs:
+    def test_needs_a_namespace(self, tmp_path, monkeypatch):
+        (tmp_path / 'rdeploy.yaml').write_text(yaml.dump({
+            'version': '3', 'configs': {'staging': {
+                'project_name': 'svc',
+                'cloud_provider': {'name': 'gcp', 'project': 'my-project'},
+                'gitops_repo': 'my-org/gitops-staging'}}}))
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(SystemExit, match='namespace'):
+            gitops.logs(MagicMock(spec=Context), 'staging', 'job-1')
+
     def test_filter_matches_both_job_name_labels(self):
         query = gitops.log_filter('ns', 'job-1')
         assert query == (
@@ -393,7 +435,10 @@ def gitops_repo(tmp_path, monkeypatch, template_text):
         '# One line per task file; _template.yaml is never listed.\nresources: []\n')
     (src / 'apps' / SERVICE / 'values.yaml').write_text(yaml.dump({
         'image': {'repository': 'registry.example.com/my-project/example-service',
-                  'tag': 'abc123@sha256:deadbeef', 'pullPolicy': 'IfNotPresent'}}))
+                  'tag': 'abc123@sha256:deadbeef', 'pullPolicy': 'IfNotPresent'},
+        'secretManager': {'enabled': True, 'environment': 'staging',
+                          'keys': ['SECRET_KEY', 'API_TOKEN'],
+                          'location': 'europe-west1'}}))
     _git('init', '-q', str(src))
     _git('add', '-A', cwd=src)
     _git('commit', '-q', '-m', 'init', cwd=src)
@@ -517,3 +562,25 @@ class TestEndToEnd:
         with pytest.raises(SystemExit) as exit_info:
             program.run(['rdeploy', 'task', 'staging', '--', 'true'])
         assert 'gitops_repo' in str(exit_info.value.code)
+
+
+class TestSecretValuesFromGitops:
+    """`rdeploy secret` reads secretManager.keys from the config repo when
+    the config deploys through Flux (its local values file is gone)."""
+
+    def test_keys_come_from_the_config_repo(self, gitops_repo):
+        from rdeploy import secret_manager as sm
+        _, _, smset = sm.load_settings('staging')
+        assert list(smset.keys) == ['SECRET_KEY', 'API_TOKEN']
+        assert smset.name_of('SECRET_KEY') == 'staging--example-service--SECRET_KEY'
+        assert smset.values_path == ('my-org/gitops-staging'
+                                     ' apps/example-service/values.yaml')
+
+    def test_missing_app_folder_exits(self, gitops_repo):
+        from rdeploy import secret_manager as sm
+        settings = yaml.safe_load(open('rdeploy.yaml'))
+        settings['configs']['staging']['project_name'] = 'other-service'
+        with open('rdeploy.yaml', 'w') as stream:
+            yaml.dump(settings, stream)
+        with pytest.raises(SystemExit, match='No my-org/gitops-staging apps/other-service'):
+            sm.load_settings('staging')

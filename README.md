@@ -407,7 +407,7 @@ configs:
 | `helm_chart_version` | Helm chart version |
 | `helm_version` | Helm binary version (for local installs) |
 | `use_system_helm` | Use system Helm binary (default: `true`) |
-| `gitops_repo` | GitHub repo (`owner/name`) of the Flux config repo the service deploys from, e.g. `my-org/gitops-staging`. Needed by `rdeploy task` |
+| `gitops_repo` | GitHub repo (`owner/name`) of the Flux config repo the service deploys from, e.g. `my-org/gitops-staging`. Needed by `rdeploy task`. With it, `rdeploy secret` reads `secretManager.keys` from `apps/<service>/values.yaml` there instead of `helm_values_path` |
 | `gitops_branch` | Branch Flux deploys from (default: `main`) |
 | `gitops_direct_push` | `rdeploy task` pushes straight to `gitops_branch` instead of opening a pull request (default: `true` for the `staging` config, `false` otherwise) |
 

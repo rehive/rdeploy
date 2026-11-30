@@ -29,13 +29,29 @@ def secret_argv(argv):
     return argv
 
 
+def _value_flags():
+    """Core flags that take a value (`-n foo`, `--config foo`)."""
+    flags = set()
+    for arg in MainProgram().core_args():
+        if arg.kind is not bool and not arg.optional:
+            flags.update(('--' if len(n) > 1 else '-') + n for n in arg.names)
+    return flags
+
+
 def _command_index(argv, ddash):
     """
-    Where the command word is: the first argument that isn't a core flag. Only
-    it is rewritten, so a later `secret` or `task` (a tag, a config name, a
-    management command's argument) is left alone.
+    Where the command word is: the first argument that isn't a core flag or
+    a core flag's value. Only it is rewritten, so a later `secret` or `task`
+    (a tag, a config name, a management command's argument) is left alone.
     """
-    return next((j for j in range(1, ddash) if not argv[j].startswith('-')), None)
+    takes_value = _value_flags()
+    j = 1
+    while j < ddash:
+        word = argv[j]
+        if not word.startswith('-'):
+            return j
+        j += 2 if word in takes_value else 1
+    return None
 
 
 def task_argv(argv):

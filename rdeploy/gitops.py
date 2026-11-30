@@ -276,28 +276,40 @@ def render_task(template_text, name, image, command, header=None):
     lines = template_text.splitlines()
     while lines and (lines[0].lstrip().startswith('#') or not lines[0].strip()):
         lines.pop(0)
-    body = '\n'.join(lines) + '\n'
-    body = ARGS_LINE.sub(lambda m: m.group('indent') + 'args: ' + yaml_list(command),
-                         body)
+    # Name and image first, then check nothing else is left to fill, and only
+    # then put in the command and the header: a command that happens to hold
+    # TASK_NAME or TASK_IMAGE stays as typed.
     out = []
-    for line in body.splitlines():
+    for line in lines:
         if not line.lstrip().startswith('#'):
             line = re.sub(r'\b{p}\b'.format(p=PLACEHOLDER_NAME), name, line)
             line = re.sub(r'\b{p}\b'.format(p=PLACEHOLDER_IMAGE), image, line)
         out.append(line)
-    rendered = '\n'.join(out) + '\n'
+    body = '\n'.join(out) + '\n'
+    body_without_args = ARGS_LINE.sub('', body)
+    if any(p in body_without_args for p in (PLACEHOLDER_NAME, PLACEHOLDER_IMAGE,
+                                            PLACEHOLDER_COMMAND)):
+        raise GitopsError("The task template has a TASK_ placeholder rdeploy"
+                          " doesn't fill (only metadata.name, the image and"
+                          " `args: TASK_COMMAND`).")
+    body = ARGS_LINE.sub(lambda m: m.group('indent') + 'args: ' + yaml_list(command),
+                         body)
+    rendered = body
     if header:
-        rendered = ''.join('# {0}\n'.format(h).replace('# \n', '#\n')
-                           for h in header) + rendered
+        # Every line of every header item is a comment, so a multi-line
+        # command can't spill into the YAML.
+        comment = []
+        for item in header:
+            for line in str(item).splitlines() or ['']:
+                comment.append(('# ' + line).rstrip())
+        rendered = '\n'.join(comment) + '\n' + rendered
 
     # Read it back: what Kubernetes gets must be exactly what was asked.
     job = yaml.safe_load(rendered)
     containers = _find_containers(job)
     if (job['metadata']['name'] != name
             or image not in [c.get('image') for c in containers]
-            or list(command) not in [c.get('args') for c in containers]
-            or any(p in rendered for p in (PLACEHOLDER_NAME, PLACEHOLDER_IMAGE,
-                                           PLACEHOLDER_COMMAND))):
+            or list(command) not in [c.get('args') for c in containers]):
         raise GitopsError("Filling the task template didn't give the expected Job.")
     return rendered
 
@@ -562,17 +574,18 @@ def run(ctx, config, service=None, slug=None, yes=False, dry_run=False):
 @task(name='logs', help={
     'config': 'rdeploy config, e.g. staging',
     'name': 'The task (Job) name rdeploy task printed',
-    'service': 'Service (default: project_name)',
     'freshness': 'How far back to look (default 7d)',
     'follow': 'Keep polling for new lines (Ctrl-C stops)',
 })
-def logs(ctx, config, name, service=None, freshness='7d', follow=False):
+def logs(ctx, config, name, freshness='7d', follow=False):
     """
     Print a task's output from Cloud Logging
     """
-    settings = load_settings(config, service)
+    settings = load_settings(config)
     if not settings.project:
         sys.exit('Set cloud_provider.project in rdeploy.yaml.')
+    if not settings.namespace:
+        sys.exit("Set namespace for '{config}' in rdeploy.yaml.".format(config=config))
     seen, last = set(), None
     try:
         while True:

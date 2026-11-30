@@ -4,7 +4,9 @@
 The rehive-service chart (1.4.0+) mounts one regional secret per key in
 `secretManager.keys`, named `<environment>--<service>--<KEY>`, with the GKE
 Secret Manager add-on. These tasks read the same settings from the config's
-`helm_values_path`, so they always name the secrets the pods load.
+values: `apps/<service>/values.yaml` in its `gitops_repo` when it deploys
+through Flux, otherwise its `helm_values_path`. So they always name the
+secrets the pods load.
 
 Secret values never go on a command line, to the terminal, to a log or to
 disk: they are held in memory and passed to gcloud on stdin.
@@ -73,12 +75,38 @@ class SecretSettings:
 
 
 def read_values(config_dict):
-    """The config's Helm values, or {} when it has no values file."""
+    """The config's local Helm values, or {} when it has no values file."""
     path = config_dict.get('helm_values_path')
     if not path or not os.path.exists(path):
         return {}
     with open(path) as stream:
         return yaml.safe_load(stream) or {}
+
+
+def _gitops_values(config, config_dict):
+    """The service's values from its Flux config repo, and where they came from."""
+    import shutil
+    import tempfile
+    from rdeploy import gitops
+    try:
+        settings = gitops.GitopsSettings(config, config_dict)
+    except gitops.GitopsError as err:
+        sys.exit(str(err))
+    rel = '{app}/values.yaml'.format(app=settings.app_dir)
+    where = '{repo} {rel}'.format(repo=settings.repo, rel=rel)
+    workdir = tempfile.mkdtemp(prefix='rdeploy-secret-')
+    try:
+        try:
+            gitops.clone(settings, os.path.join(workdir, 'repo'))
+        except gitops.GitopsError as err:
+            sys.exit("Can't read {where}: {err}".format(where=where, err=err))
+        path = os.path.join(workdir, 'repo', rel)
+        if not os.path.exists(path):
+            sys.exit("No {where}.".format(where=where))
+        with open(path) as stream:
+            return yaml.safe_load(stream) or {}, where
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def load_settings(config):
@@ -87,11 +115,16 @@ def load_settings(config):
         config_dict = settings_dict['configs'][config]
     except KeyError:
         sys.exit("No config '{config}' in rdeploy.yaml.".format(config=config))
-    path = config_dict.get('helm_values_path')
-    if not path or not os.path.exists(path):
-        sys.exit("Can't read the Helm values for '{config}' (helm_values_path:"
-                 " {path}).".format(config=config, path=path))
-    smset = SecretSettings(config, config_dict, read_values(config_dict))
+    if config_dict.get('gitops_repo'):
+        values, path = _gitops_values(config, config_dict)
+    else:
+        path = config_dict.get('helm_values_path')
+        if not path or not os.path.exists(path):
+            sys.exit("Can't read the Helm values for '{config}' (helm_values_path:"
+                     " {path}).".format(config=config, path=path))
+        values = read_values(config_dict)
+    smset = SecretSettings(config, config_dict, values)
+    smset.values_path = path
     if not smset.keys:
         sys.exit('No secretManager.keys in {path}.'.format(path=path))
     if smset.prefix is None:
@@ -353,7 +386,7 @@ def set_secret(ctx, config, key, generate=False):
     if key not in smset.keys:
         print("note: {key} isn't in secretManager.keys in {path}, so pods"
               " won't load it.".format(key=key,
-                                       path=smset.config_dict['helm_values_path']),
+                                       path=smset.values_path),
               file=sys.stderr)
     data = (py_secrets.token_urlsafe(48).encode() if generate
             else _read_value(key, config))
