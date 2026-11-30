@@ -48,6 +48,8 @@ rdeploy git-release patch
 | `live-image` | Display the currently deployed image and tag |
 | `shell` | Exec into a management container |
 | `manage` | Run a Django management command in-cluster |
+| `task` | Run a one-off command as a Kubernetes Job through Flux, for services with `gitops_repo` (see [One-off tasks through Flux](#one-off-tasks-through-flux)) |
+| `task logs` | Print a task's output from Cloud Logging |
 | `create-namespace` | Create a Kubernetes namespace |
 | `secret list` | List a service's Secret Manager secrets and their newest version, never values (see [Secrets in Secret Manager](#secrets-in-secret-manager)) |
 | `secret set` | Add a new version of a secret, from a hidden prompt or stdin |
@@ -250,6 +252,75 @@ this, gcloud fails with `ACCESS_TOKEN_TYPE_UNSUPPORTED` or "Project ID ...
 does not match the expected format". An override already in your environment
 wins.
 
+## One-off tasks through Flux
+
+A service that deploys through Flux has a folder in a config repo,
+`my-org/gitops-staging` or `my-org/gitops-production`, named by `gitops_repo`
+in its `rdeploy.yaml` config:
+
+```
+apps/<service>/values.yaml                the rehive-service chart's values (image.repository, image.tag)
+apps/<service>/tasks/_template.yaml       a Job with TASK_NAME, TASK_IMAGE and `args: TASK_COMMAND`
+apps/<service>/tasks/kustomization.yaml   lists the task files under resources:
+apps/<service>/tasks/<name>.yaml          one file per task
+```
+
+`rdeploy task` runs a one-off command there, in a pod like the service's own
+(same service account, env and Secret Manager secrets), and keeps a record of
+it in the config repo:
+
+```bash
+rdeploy task staging -- python manage.py rebuild_search_index
+rdeploy task production --slug fix-balances -- python manage.py fix_balances --since 2026-11-01
+rdeploy task staging --dry-run -- python manage.py my_command   # only print the file
+rdeploy task logs staging example-service-task-20261130-1405-rebuild-search-index
+rdeploy task logs staging <name> --follow
+```
+
+Everything after `--` is the command, word for word as your shell split it.
+`rdeploy task`:
+
+1. clones the config's `gitops_repo` (branch `gitops_branch`, default `main`),
+2. reads the image the service runs from `apps/<service>/values.yaml`
+   (`image.repository:image.tag`),
+3. fills in `_template.yaml`: the Job name
+   `<service>-task-<yyyymmdd-HHMM>-<slug>` (UTC; `-2`, `-3`... if taken), the
+   image, and the command as the container's `args`,
+4. adds the file to `tasks/kustomization.yaml`,
+5. shows the file and asks before going on (`--yes` skips the question),
+6. on `staging` (or with `gitops_direct_push: true`) commits
+   `task(<service>): <command>` and pushes it to the branch; otherwise pushes
+   the branch `task/<name>` and opens a pull request with `gh`. The task runs
+   once the pull request is merged.
+
+The slug comes from the command (`python manage.py rebuild_search_index`
+gives `rebuild-search-index`) unless you pass `--slug`. `--service` names
+another folder than `project_name`. Commits use your own git config, signing
+included. Set `RDEPLOY_GITOPS_REPO_URL` to clone from somewhere else than
+`git@github.com:<gitops_repo>.git`; `{repo}` in it is replaced by
+`gitops_repo`.
+
+rdeploy refuses a template without the annotation
+`kustomize.toolkit.fluxcd.io/ssa: IfNotPresent` or with
+`ttlSecondsAfterFinished`: Flux creates the Job once and never updates or
+re-creates it, so a task runs once.
+
+`rdeploy task logs <config> <name>` reads the pod's output from Cloud
+Logging (`--freshness`, default `7d`, says how far back to look; `--follow`
+keeps polling). It matches the pod by the labels GKE copies from the Job,
+`k8s-pod/job-name` or `k8s-pod/batch_kubernetes_io/job-name`. `manage` and
+`shell` still work on these services but print a reminder to use
+`rdeploy task`.
+
+### Migrations or tasks
+
+- Schema changes, and small data fixes that belong with them, go in Django
+  migrations: they run with every deploy.
+- Large backfills and other one-off commands are tasks.
+- Every task command must be idempotent: running it twice has to be
+  harmless: a task can be created twice, or stop halfway and need running
+  again.
+
 ## Configuration
 
 rdeploy is configured via an `rdeploy.yaml` file in your project root. The file supports versioned schemas (v1, v2, v3).
@@ -263,7 +334,7 @@ configs:
     project_name: my-service
     namespace: staging
     kube_context: gke_my-project_us-central1_cluster-1
-    docker_image: gcr.io/my-project/my-service:latest
+    docker_image: registry.example.com/my-project/my-service:latest
     cloud_provider:
       name: gcp
       project: my-project
@@ -280,7 +351,7 @@ configs:
     project_name: my-service
     namespace: production
     kube_context: gke_my-project_us-central1_cluster-1
-    docker_image: gcr.io/my-project/my-service:latest
+    docker_image: registry.example.com/my-project/my-service:latest
     cloud_provider:
       name: gcp
       project: my-project
@@ -302,7 +373,7 @@ configs:
   staging:
     project_name: my-service
     namespace: staging
-    docker_image: gcr.io/my-project/my-service:latest
+    docker_image: registry.example.com/my-project/my-service:latest
     cloud_provider:
       name: gcp
       project: my-project
@@ -336,6 +407,9 @@ configs:
 | `helm_chart_version` | Helm chart version |
 | `helm_version` | Helm binary version (for local installs) |
 | `use_system_helm` | Use system Helm binary (default: `true`) |
+| `gitops_repo` | GitHub repo (`owner/name`) of the Flux config repo the service deploys from, e.g. `my-org/gitops-staging`. Needed by `rdeploy task` |
+| `gitops_branch` | Branch Flux deploys from (default: `main`) |
+| `gitops_direct_push` | `rdeploy task` pushes straight to `gitops_branch` instead of opening a pull request (default: `true` for the `staging` config, `false` otherwise) |
 
 #### Charts in Artifact Registry
 

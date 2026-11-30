@@ -1,0 +1,70 @@
+# A one-off command for example-service. `rdeploy task staging -- <command>`
+# writes a copy of this file; by hand, copy it and replace the three TASK_
+# placeholders. Not applied itself (not listed in kustomization.yaml).
+#
+#   TASK_NAME     example-service-task-<yyyymmdd-HHMM>-<slug>
+#   TASK_IMAGE    exactly image.repository:image.tag from ../values.yaml
+#   TASK_COMMAND  the command as a list, e.g. [python, manage.py, my_command]
+#
+# Commands must be idempotent: running one twice has to be harmless.
+# Output: Cloud Logging, or `rdeploy task logs staging <name>`.
+# The pod matches the service's own (rehive-service chart): same
+# ServiceAccount, env, Secret Manager secrets and with-secrets loader. The
+# config repo's CI checks this.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: TASK_NAME
+  labels:
+    app.kubernetes.io/name: example-service
+    app.kubernetes.io/component: task
+  annotations:
+    kustomize.toolkit.fluxcd.io/ssa: IfNotPresent   # created once, never updated or re-run
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: example-service
+        app.kubernetes.io/component: task
+    spec:
+      serviceAccountName: example-service
+      restartPolicy: Never
+      nodeSelector:
+        iam.gke.io/gke-metadata-server-enabled: "true"
+      containers:
+        - name: task
+          image: TASK_IMAGE
+          command: ["/opt/rehive/bin/with-secrets"]
+          args: TASK_COMMAND
+          env:
+            - name: ALLOWED_HOSTS
+              value: "*"
+            - name: CSRF_TRUSTED_ORIGINS
+              value: https://example-service.staging.example.com
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: secret-manager
+              mountPath: /var/run/secrets/rehive
+              readOnly: true
+            - name: with-secrets
+              mountPath: /opt/rehive/bin
+              readOnly: true
+      volumes:
+        - name: secret-manager
+          csi:
+            driver: secrets-store-gke.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: example-service-secret-manager
+        - name: with-secrets
+          configMap:
+            name: example-service-with-secrets
+            defaultMode: 365

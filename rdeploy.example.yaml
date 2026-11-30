@@ -27,6 +27,9 @@ configs:
       region: europe-west4
       helm_registry: europe-west4-docker.pkg.dev
     namespace: staging
+    # Deploys through Flux: `rdeploy task staging -- <command>`
+    gitops_repo: my-org/gitops-staging
+    gitops_branch: main
     helm_values_path: ./etc/helm/staging/values.yaml
     helm_chart: rehive-service
     helm_chart_version: 0.2.0

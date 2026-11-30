@@ -1334,6 +1334,13 @@ class TestSecretCommandLine:
         (['rdeploy', 'decode-secret', 'staging', 'secret'],
          ['rdeploy', 'decode-secret', 'staging', 'secret']),
         (['rdeploy', 'upgrade', 'staging', '1.0'], ['rdeploy', 'upgrade', 'staging', '1.0']),
+        # Only the command word counts: `secret list` later on is an argument.
+        (['rdeploy', 'manage', 'staging', 'secret', 'list'],
+         ['rdeploy', 'manage', 'staging', 'secret', 'list']),
+        (['rdeploy', 'upgrade', 'secret', 'set'], ['rdeploy', 'upgrade', 'secret', 'set']),
+        # Core flags before the command are skipped.
+        (['rdeploy', '--echo', 'secret', 'check', 'staging'],
+         ['rdeploy', '--echo', 'secret.check', 'staging']),
     ])
     def test_secret_argv(self, argv, expected):
         assert secret_argv(argv) == expected
