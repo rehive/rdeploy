@@ -20,6 +20,7 @@ from rdeploy.exceptions import ReleaseError, ExecuteError
 from rdeploy import gke_auth
 from rdeploy.helm_chart import fetch_chart, ChartFetchError
 from rdeploy.secret_manager import check_before_release
+from rdeploy.gitops import flux_hint
 
 from rdeploy.utils import (get_settings, confirm, get_helm_bin, get_helm_os_string,
                            yaml_decode_data_fields, build_management_cmd,
@@ -826,6 +827,9 @@ def shell(ctx, config, tag=None):
     set_context(ctx, config)
     settings_dict = get_settings()
     config_dict = settings_dict['configs'][config]
+    hint = flux_hint(config, config_dict)
+    if hint:
+        print(hint)
     context, _ = get_kube_target(settings_dict, config_dict)
     management_cmd = build_management_cmd(config_dict, "/bin/bash", tag,
                                           kube_context=context)
@@ -838,6 +842,9 @@ def manage(ctx, config, cmd, tag=None):
     set_context(ctx, config)
     settings_dict = get_settings()
     config_dict = settings_dict['configs'][config]
+    hint = flux_hint(config, config_dict)
+    if hint:
+        print(hint)
     context, _ = get_kube_target(settings_dict, config_dict)
     management_cmd = build_management_cmd(config_dict, f'python manage.py {cmd}', tag,
                                           kube_context=context)
