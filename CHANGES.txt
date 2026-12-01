@@ -1,4 +1,24 @@
-Version 0.6.0, unreleased
+Version 0.7.0, 2026-12-01
+===============================
+- New `rdeploy task <config> -- <command...>` runs a one-off command as a
+  Kubernetes Job for a service that deploys through Flux. It fills
+  `apps/<service>/tasks/_template.yaml` in the config's `gitops_repo` with a
+  name (`<service>-task-<yyyymmdd-HHMM>-<slug>`), the deployed image and the
+  command, lists it in `tasks/kustomization.yaml`, and after confirmation
+  pushes it (staging, or `gitops_direct_push: true`) or opens a pull request
+  with `gh`. `--dry-run`, `--yes`, `--service` and `--slug` are supported.
+- New `rdeploy task logs <config> <name>` reads a task's output from Cloud
+  Logging (`--freshness`, `--follow`).
+- New rdeploy.yaml keys: `gitops_repo`, `gitops_branch` and
+  `gitops_direct_push`.
+- `rdeploy secret` reads `secretManager.keys` from the gitops repo's
+  `apps/<service>/values.yaml` for configs with `gitops_repo`.
+- `manage` and `shell` print a hint on configs with `gitops_repo`.
+- `rdeploy secret` and `rdeploy task` only rewrite the command word, so a
+  later argument that happens to be `secret` or `task` is left alone.
+
+----
+Version 0.6.0, 2026-11-25
 ===============================
 - New `rdeploy secret` commands manage a service's secrets in Google Secret
   Manager, as loaded by the rehive-service chart 1.4.0+ (`secretManager` in
