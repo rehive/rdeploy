@@ -1,3 +1,13 @@
+Unreleased
+===============================
+- New `rdeploy release <config>` pushes the next release tag
+  (`v<major>.<YYYYMMDD>.<N>`) to a `gitops_repo` that Flux follows by semver
+  tag, after listing what's new since the last release. `--rollback` (with
+  optional `--to <tag>`) tags the previous release's commit instead;
+  `--dry-run` and `--yes` are supported. Tags are signed with `git tag --sign`.
+- New rdeploy.yaml key: `release_tag_major` (default 1).
+
+----
 Version 0.7.0, 2026-12-01
 ===============================
 - New `rdeploy task <config> -- <command...>` runs a one-off command as a

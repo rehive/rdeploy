@@ -49,6 +49,7 @@ rdeploy git-release patch
 | `shell` | Exec into a management container |
 | `manage` | Run a Django management command in-cluster |
 | `task` | Run a one-off command as a Kubernetes Job through Flux, for services with `gitops_repo` (see [One-off tasks through Flux](#one-off-tasks-through-flux)) |
+| `release` | Push the next release tag to a config repo Flux follows by tag; `--rollback` tags the previous release (see [Release tags for Flux](#release-tags-for-flux)) |
 | `task logs` | Print a task's output from Cloud Logging |
 | `create-namespace` | Create a Kubernetes namespace |
 | `secret list` | List a service's Secret Manager secrets and their newest version, never values (see [Secrets in Secret Manager](#secrets-in-secret-manager)) |
@@ -321,6 +322,44 @@ keeps polling). It matches the pod by the labels GKE copies from the Job,
   harmless: a task can be created twice, or stop halfway and need running
   again.
 
+## Release tags for Flux
+
+A config repo can deploy at release tags rather than on every merge: Flux's
+GitRepository follows the newest semver tag (`ref: {semver: ">=1.0.0"}`), so
+a merged pull request waits until someone tags it. `rdeploy release` makes
+those tags:
+
+```bash
+rdeploy release production              # what's new since the last release, then the next tag
+rdeploy release production --dry-run    # only show it
+rdeploy release production --rollback  # tag the previous release's commit
+rdeploy release production --rollback --to v1.20261201.0
+```
+
+Release tags look like `v<major>.<YYYYMMDD>.<N>`, for example `v1.20261203.0`:
+the date is one number because Flux's semver library refuses leading zeros
+(`v2026.0105.0` would be ignored), and N counts that day's releases from 0, in
+UTC. `release_tag_major` in the config sets the major (default 1). Other tags
+in the repo are ignored.
+
+`rdeploy release <config>`:
+
+1. clones the config's `gitops_repo` (branch `gitops_branch`, default `main`)
+   with its tags,
+2. lists the commits on the branch since the newest release tag (refusing
+   when there are none),
+3. asks before going on (`--yes` skips the question),
+4. tags the branch head with the next release tag, signed with your git
+   signing setup (`git tag --sign`), and pushes it. Flux deploys it at its
+   next sync.
+
+`--rollback` tags the newest earlier release whose commit is an ancestor of
+the one released now (or `--to`'s), and lists the commits it undoes. Flux
+deploys the highest tag, so a new tag on an older commit rolls back without
+moving or deleting any tag, and the tag list stays a record of what ran.
+Rolling back twice goes further back. Configs that deploy every push
+(`gitops_direct_push`, or the `staging` config) have no release tags.
+
 ## Configuration
 
 rdeploy is configured via an `rdeploy.yaml` file in your project root. The file supports versioned schemas (v1, v2, v3).
@@ -410,6 +449,7 @@ configs:
 | `gitops_repo` | GitHub repo (`owner/name`) of the Flux config repo the service deploys from, e.g. `my-org/gitops-staging`. Needed by `rdeploy task`. With it, `rdeploy secret` reads `secretManager.keys` from `apps/<service>/values.yaml` there instead of `helm_values_path` |
 | `gitops_branch` | Branch Flux deploys from (default: `main`) |
 | `gitops_direct_push` | `rdeploy task` pushes straight to `gitops_branch` instead of opening a pull request (default: `true` for the `staging` config, `false` otherwise) |
+| `release_tag_major` | The major of `rdeploy release`'s tags, `v<major>.<YYYYMMDD>.<N>` (default `1`) |
 
 #### Charts in Artifact Registry
 
