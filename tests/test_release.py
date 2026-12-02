@@ -54,6 +54,10 @@ class TestTags:
         with pytest.raises(ReleaseError):
             release.next_tag(['v2.20261203.0'], major=1, now=NOW)
 
+    def test_higher_tags(self):
+        tags = ['v1.20261202.0', 'v9.9.9', '99.0.0', '2', 'v2.0.0-rc.1', '0.5.0', 'v1.2.3', 'flux-v1', 'v01.0.0']
+        assert release.higher_tags(tags, 'v1.20261203.0') == ['2', '99.0.0', 'v9.9.9']
+
 
 # A real config repo: a bare origin and a clone of it.
 ######################################################
@@ -126,13 +130,15 @@ class TestRelease:
         release.make_release(settings, dry_run=True, now=NOW)
         assert set(remote_tags(origin)) == {'v1.20261202.0'}
 
-    def test_ignores_other_tags(self, origin, settings):
+    def test_ignores_other_tags_but_warns(self, origin, settings, capsys):
         first = commit(origin, 'first')
         tag(origin, 'v1.20261202.0', first)
         tag(origin, 'v9.9.9', commit(origin, 'second'))
         plan = release.make_release(settings, yes=True, now=NOW)
         assert plan['current'] == 'v1.20261202.0'
         assert plan['tag'] == 'v1.20261203.0'
+        assert plan['higher'] == ['v9.9.9']
+        assert 'Warning: v9.9.9 sort above v1.20261203.0' in capsys.readouterr().out
 
 
 class TestRollback:
@@ -165,6 +171,14 @@ class TestRollback:
         tag(origin, 'v1.20261202.2', commit(origin, 'c'))
         release.make_release(settings, rollback=True, to='v1.20261202.0', yes=True, now=NOW)
         assert remote_tags(origin)['v1.20261203.0'] == a
+
+    def test_to_must_be_older(self, origin, settings):
+        a = commit(origin, 'a')
+        tag(origin, 'v1.20261202.0', a)
+        tag(origin, 'v1.20261202.1', commit(origin, 'b'))
+        tag(origin, 'v1.20261202.2', a)   # rolled back to a
+        with pytest.raises(ReleaseError, match="isn't older than the release running now"):
+            release.make_release(settings, rollback=True, to='v1.20261202.1', yes=True, now=NOW)
 
     def test_to_must_be_a_release_tag(self, origin, settings):
         tag(origin, 'v1.20261202.0', commit(origin, 'a'))

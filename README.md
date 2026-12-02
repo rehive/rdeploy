@@ -325,9 +325,9 @@ keeps polling). It matches the pod by the labels GKE copies from the Job,
 ## Release tags for Flux
 
 A config repo can deploy at release tags rather than on every merge: Flux's
-GitRepository follows the newest semver tag (`ref: {semver: ">=1.0.0"}`), so
-a merged pull request waits until someone tags it. `rdeploy release` makes
-those tags:
+GitRepository follows the newest semver tag in its range (for example
+`ref: {semver: ">=1.0.0 <2.0.0"}`), so a merged pull request waits until
+someone tags it. `rdeploy release` makes those tags:
 
 ```bash
 rdeploy release production              # what's new since the last release, then the next tag
@@ -340,7 +340,10 @@ Release tags look like `v<major>.<YYYYMMDD>.<N>`, for example `v1.20261203.0`:
 the date is one number because Flux's semver library refuses leading zeros
 (`v2026.0105.0` would be ignored), and N counts that day's releases from 0, in
 UTC. `release_tag_major` in the config sets the major (default 1). Other tags
-in the repo are ignored.
+in the repo are ignored, but `rdeploy release` warns about any that Flux would
+rank above the new tag (`v9.9.9`, `99.0.0`): if the GitRepository's range
+includes them, Flux follows them instead. Cap the range at the next major and
+limit who can create tags, so a stray tag can't stall releases.
 
 `rdeploy release <config>`:
 
@@ -353,8 +356,15 @@ in the repo are ignored.
    signing setup (`git tag --sign`), and pushes it. Flux deploys it at its
    next sync.
 
+Set up signing to match the keys your GitRepository's `verify` Secret holds:
+for SSH keys (`.sshpub`), `git config --global gpg.format ssh` and
+`git config --global user.signingkey ~/.ssh/<key>.pub`. A tag signed with
+another key or format doesn't verify, so Flux stays on the previous release
+until the next correctly signed tag.
+
 `--rollback` tags the newest earlier release whose commit is an ancestor of
-the one released now (or `--to`'s), and lists the commits it undoes. Flux
+the one released now (or `--to`'s, which must also be older), and lists the
+commits it undoes. Flux
 deploys the highest tag, so a new tag on an older commit rolls back without
 moving or deleting any tag, and the tag list stays a record of what ran.
 Rolling back twice goes further back. Configs that deploy every push

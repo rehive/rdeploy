@@ -31,6 +31,10 @@ from rdeploy.gitops import GitopsError, _run
 from rdeploy.utils import confirm
 
 TAG_RE = re.compile(r'^v(?P<major>0|[1-9][0-9]*)\.(?P<date>[1-9][0-9]{7})\.(?P<n>0|[1-9][0-9]*)$')
+# Any tag Flux's semver library reads as a version: optional v, one to three
+# numbers without leading zeros, optional pre-release and build metadata.
+SEMVER_RE = re.compile(r'^v?(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?(?:\.(0|[1-9][0-9]*))?'
+                       r'(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$')
 DEFAULT_MAJOR = 1
 
 
@@ -72,6 +76,23 @@ def next_tag(tags, major=DEFAULT_MAJOR, now=None):
     return 'v{0}.{1}.{2}'.format(*candidate)
 
 
+def higher_tags(tags, tag):
+    """
+    Other tags that Flux's semver ordering puts above release tag `tag`
+    (pre-releases aside, as Flux skips them). If the GitRepository's semver
+    range includes one, Flux follows it instead of `tag`.
+    """
+    planned = parse_tag(tag)
+    higher = []
+    for other in tags:
+        match = SEMVER_RE.match(other)
+        if parse_tag(other) or not match or match.group(4):
+            continue
+        if tuple(int(part or 0) for part in match.group(1, 2, 3)) > planned:
+            higher.append(other)
+    return sorted(higher)
+
+
 def previous_release(tags, commit_of, current_commit, is_ancestor, to=None):
     """
     The tag to roll back to: `to` if given, else the newest release tag whose
@@ -84,6 +105,10 @@ def previous_release(tags, commit_of, current_commit, is_ancestor, to=None):
             raise ReleaseError("'{to}' isn't a release tag (v<major>.<YYYYMMDD>.<N>).".format(to=to))
         if commit_of(to) == current_commit:
             raise ReleaseError('{to} is the commit already released.'.format(to=to))
+        if not is_ancestor(commit_of(to), current_commit):
+            raise ReleaseError(
+                "{to} isn't older than the release running now, and --rollback only goes back."
+                ' To release newer commits, run without --rollback.'.format(to=to))
         return to
     for tag in reversed(ordered):
         commit = commit_of(tag)
@@ -142,14 +167,17 @@ def plan_release(repo, settings, rollback=False, to=None, major=DEFAULT_MAJOR, n
         rng = (current_commit + '..' + commit) if current_commit else commit
         log = _git(repo, 'log', '--oneline', '--no-decorate', rng)
     # Flux reads any tag; only commits on the branch are ever released.
-    if commit != head:
-        _run(['git', 'merge-base', '--is-ancestor', commit, head], cwd=repo)
+    if commit != head and not is_ancestor(commit, head):
+        raise ReleaseError("{commit} ({tag}) isn't on {branch}: only commits on the branch are"
+                           ' released.'.format(commit=commit[:12], tag=back_to, branch=settings.branch))
+    tag = next_tag(tags, major, now)
     return {
-        'tag': next_tag(tags, major, now),
+        'tag': tag,
         'commit': commit,
         'current': current,
         'back_to': back_to,
         'log': log.splitlines(),
+        'higher': higher_tags(tags, tag),
     }
 
 
@@ -163,6 +191,11 @@ def describe(settings, plan, rollback):
         lines.append('New on {branch} since then:'.format(branch=settings.branch))
     lines += ['  ' + line for line in plan['log']] or ['  (no commits)']
     lines.append('Next tag: {tag} on {commit}'.format(tag=plan['tag'], commit=plan['commit'][:12]))
+    if plan.get('higher'):
+        lines.append('Warning: {tags} sort above {tag}. If the GitRepository\'s semver range includes'
+                     ' them, Flux follows them instead of this release (or stays stuck on one whose'
+                     ' signature fails). Narrow the range or remove them.'.format(
+                         tags=', '.join(plan['higher']), tag=plan['tag']))
     return '\n'.join(lines)
 
 

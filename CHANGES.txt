@@ -5,6 +5,9 @@ Unreleased
   tag, after listing what's new since the last release. `--rollback` (with
   optional `--to <tag>`) tags the previous release's commit instead;
   `--dry-run` and `--yes` are supported. Tags are signed with `git tag --sign`.
+  It warns about other tags Flux would rank above the new one, refuses a
+  `--to` that isn't older than the current release, and only tags commits on
+  the branch.
 - New rdeploy.yaml key: `release_tag_major` (default 1).
 
 ----
