@@ -334,6 +334,7 @@ rdeploy release production              # what's new since the last release, the
 rdeploy release production --dry-run    # only show it
 rdeploy release production --rollback  # tag the previous release's commit
 rdeploy release production --rollback --to v1.20261201.0
+rdeploy release production --allow-unreviewed "incident 42: hotfix, reviewed after merge"
 ```
 
 Release tags look like `v<major>.<YYYYMMDD>.<N>`, for example `v1.20261203.0`:
@@ -350,11 +351,66 @@ limit who can create tags, so a stray tag can't stall releases.
 1. clones the config's `gitops_repo` (branch `gitops_branch`, default `main`)
    with its tags,
 2. lists the commits on the branch since the newest release tag (refusing
-   when there are none),
-3. asks before going on (`--yes` skips the question),
-4. tags the branch head with the next release tag, signed with your git
-   signing setup (`git tag --sign`), and pushes it. Flux deploys it at its
-   next sync.
+   when there are none), one line each: the pull request that merged it and
+   who approved it, then a link to GitHub's compare view,
+3. refuses to go on if a commit reached the branch without a human approval
+   (see below),
+4. asks before going on (`--yes` skips the question),
+5. tags the branch head with the next release tag, signed with your git
+   signing setup (`git tag --sign`), and pushes it. The tag's message lists
+   the pull requests. Flux deploys it at its next sync.
+
+```
+my-org/gitops-production (production)
+Released now: v1.20261202.0
+New on main since then:
+  #14 Raise example-service memory to 1Gi (approved by alice)
+  #12 Release example-service 2222222 (image only, merged by release-bot[bot])
+Compare: https://github.com/my-org/gitops-production/compare/v1.20261202.0...cfaff8f01986
+Next tag: v1.20261203.0 on cfaff8f01986
+```
+
+### Review happens on the pull requests
+
+`rdeploy release` is the last look before Flux deploys, not a review. Before
+tagging, it checks how each commit since the last release reached the branch.
+A commit passes when it is the squash or merge commit of a pull request merged
+into the branch, and a person (not a bot, not the author) approved the pull
+request's last commit, with no later change request or dismissal. A commit
+that only changes image references in YAML files also passes without an
+approval, so an image release that a bot merges doesn't need a person. Anything
+else stops the release:
+
+```
+  #15 Point ingress at a new host (NOT APPROVED, merged by release-bot[bot])
+...
+Not tagging: #15 reached main without a human approval and changes more than
+image references. Review on GitHub, or release anyway with
+--allow-unreviewed "<reason>"; the reason goes in the tag message.
+```
+
+It also stops when GitHub can't be reached, rather than tagging unchecked.
+`--allow-unreviewed "<reason>"` releases anyway in both cases, and writes the
+reason into the tag's message next to the list. `--dry-run` shows the same
+view and says whether a release would stop. `--rollback` shows it too, as
+what the rollback undoes, but never stops: it goes back to a commit that was
+released before.
+
+GitHub is read with `gh api graphql`, so `gh auth status` must show a login
+that can read the config repo's pull requests. Rebase merges aren't recognized:
+their commits aren't a pull request's merge commit, so they need an approval
+of their own or `--allow-unreviewed`.
+
+A commit is image-only when it only edits existing YAML files, every changed
+line is a comment or a `key: value` line for an image key, and parsing the
+files before and after shows only image values changed. Duplicate keys, or
+edits two YAML parsers could read differently (such as `010` versus `8`), don't
+count as image-only. The image keys are dotted paths matched against the end of
+the changed key's path, with list positions left out. The default,
+`[image, image.repository, image.registry, image.tag, image.digest]`, covers
+Helm's `image.tag` and a container's `image:`. Set `release_image_keys` in the
+config to change them, for example `[images.newTag, images.digest]` for
+kustomize's `images:`.
 
 Set up signing to match the keys your GitRepository's `verify` Secret holds:
 for SSH keys (`.sshpub`), `git config --global gpg.format ssh` and
@@ -364,7 +420,7 @@ until the next correctly signed tag.
 
 `--rollback` tags the newest earlier release whose commit is an ancestor of
 the one released now (or `--to`'s, which must also be older), and lists the
-commits it undoes. Flux
+pull requests it undoes. Flux
 deploys the highest tag, so a new tag on an older commit rolls back without
 moving or deleting any tag, and the tag list stays a record of what ran.
 Rolling back twice goes further back. Configs that deploy every push
@@ -460,6 +516,7 @@ configs:
 | `gitops_branch` | Branch Flux deploys from (default: `main`) |
 | `gitops_direct_push` | `rdeploy task` pushes straight to `gitops_branch` instead of opening a pull request (default: `true` for the `staging` config, `false` otherwise) |
 | `release_tag_major` | The major of `rdeploy release`'s tags, `v<major>.<YYYYMMDD>.<N>` (default `1`) |
+| `release_image_keys` | YAML keys whose values are image references, as dotted paths: `rdeploy release` lets commits that only change these through without a human approval (default `[image, image.repository, image.registry, image.tag, image.digest]`) |
 
 #### Charts in Artifact Registry
 
