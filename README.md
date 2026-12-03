@@ -382,7 +382,17 @@ the repo, so the list is grouped by service: a release of one service shows
 plainly when another team's change goes out with it. A commit is listed under
 each service whose directory it changes (`apps/<service>/` by default), and
 under the top-level directory or file for anything else Flux may apply
-(`clusters/`, or `apps/` itself for `apps/kustomization.yaml`). A commit that
+(`clusters/`, or `apps/` itself for `apps/kustomization.yaml`). When a commit
+is listed more than once, each line names its other groups:
+
+```
+  example-service
+    #20 Chart 1.6.0 for all services (approved by alice; also other-service)
+  other-service
+    #20 Chart 1.6.0 for all services (approved by alice; also example-service)
+```
+
+A commit that
 only changes files Flux never applies (CI, scripts, docs, Markdown) goes under
 "Not deployed", last. The tag's message, `--dry-run` and `--rollback` use the
 same grouping.

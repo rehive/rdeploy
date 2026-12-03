@@ -2,7 +2,8 @@ Unreleased
 ===============================
 - `rdeploy release` groups the list by the service each commit changes
   (`apps/<service>/`), since one tag releases every service in the repo. A
-  commit is listed under each service it changes; anything else Flux may
+  commit is listed under each service it changes, and each of its lines
+  names the others ("also other-service"); anything else Flux may
   apply is grouped by top-level path, and commits that only change CI,
   scripts or docs go under "Not deployed". The tag's message, `--dry-run`
   and `--rollback` use the same grouping.

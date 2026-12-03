@@ -663,16 +663,45 @@ class TestGroups:
         assert message[2:12] == [
             'Changes:',
             'example-service',
-            '  #16 Raise memory everywhere (approved by alice)',
+            '  #16 Raise memory everywhere (approved by alice; also other-service)',
             'other-service',
-            '  #16 Raise memory everywhere (approved by alice)',
+            '  #16 Raise memory everywhere (approved by alice; also example-service)',
             'apps/',                                    # outside any service, but Flux may apply it
-            '  #17 Add a cluster (approved by bob)',
+            '  #17 Add a cluster (approved by bob; also clusters/)',
             'clusters/',
-            '  #17 Add a cluster (approved by bob)',
+            '  #17 Add a cluster (approved by bob; also apps/)',
             '',
         ]
         assert 'Not deployed' not in message   # README.md came with deployed files
+
+    def test_a_commit_spanning_two_services_names_the_other(self, origin, settings, github,
+                                                             released, capsys):
+        sha = commit(origin, 'Chart 1.6.0', {VALUES_PATH: VALUES.replace('512Mi', '1Gi'),
+                                             OTHER_SERVICE_PATH: VALUES})
+        github.merged(sha, 20, 'Chart 1.6.0 for all services', approved_by=['alice'])
+        expected = [
+            'example-service',
+            '  #20 Chart 1.6.0 for all services (approved by alice; also other-service)',
+            'other-service',
+            '  #20 Chart 1.6.0 for all services (approved by alice; also example-service)',
+        ]
+        release.make_release(settings, dry_run=True, now=NOW)
+        assert listed(capsys.readouterr().out) == ['  ' + line for line in expected]
+        release.make_release(settings, yes=True, now=NOW)
+        assert tag_message(origin, 'v1.20261203.0').splitlines()[3:7] == expected
+        capsys.readouterr()
+        release.make_release(settings, rollback=True, dry_run=True, now=NOW)
+        assert capsys.readouterr().out.split('Undoes:\n')[1].splitlines()[:4] == [
+            '  ' + line for line in expected]
+
+    def test_a_commit_spanning_two_services_when_github_is_down(self, origin, settings, github,
+                                                                released, capsys):
+        sha = commit(origin, 'Chart 1.6.0', {VALUES_PATH: new_image(), OTHER_SERVICE_PATH: VALUES})
+        github.error = 'HTTP 502'
+        release.make_release(settings, dry_run=True, now=NOW)
+        assert listed(capsys.readouterr().out)[:4] == [
+            '  example-service', '    {0} Chart 1.6.0 (also other-service)'.format(sha[:12]),
+            '  other-service', '    {0} Chart 1.6.0 (also example-service)'.format(sha[:12])]
 
     def test_a_commit_without_changes_isnt_deployed(self, origin, settings, github, released,
                                                     capsys):
@@ -740,8 +769,10 @@ class TestLayout:
         layout = release.layout_setting({'release_service_dirs': ['apps/*', 'jobs/*']})
         paths = {'a': ['apps/example-service/values.yaml', 'jobs/example-service/job.yaml'],
                  'b': ['apps/other-service/values.yaml']}
-        assert release.group_lines([('a', 'A'), ('b', 'B')], paths, layout) == [
-            ('apps/example-service', ['A']), ('other-service', ['B']), ('jobs/example-service', ['A'])]
+        assert release.group_lines([('a', 'A', 'ok'), ('b', 'B', None)], paths, layout) == [
+            ('apps/example-service', ['A (ok; also jobs/example-service)']),
+            ('other-service', ['B']),
+            ('jobs/example-service', ['A (ok; also apps/example-service)'])]
 
     def test_no_undeployed_paths(self):
         layout = release.layout_setting({'release_undeployed_paths': []})

@@ -506,10 +506,9 @@ class Change:
                 ', '.join(_clean(login) for login in self.earlier))
         return status
 
-    def line(self):
+    def text(self):
         title = (self.pr.get('title') if self.pr else None) or self.subject
-        return '{name} {title} ({status})'.format(name=self.name, title=_clean(title),
-                                                  status=self.status())
+        return '{name} {title}'.format(name=self.name, title=_clean(title))
 
 
 def check_changes(repo, settings, commits, image_keys):
@@ -583,28 +582,44 @@ def layout_setting(config_dict):
                   _patterns(config_dict, 'release_undeployed_paths', DEFAULT_UNDEPLOYED_PATHS))
 
 
+def _group_order(key):
+    kind, directory = key
+    return kind != SERVICE, directory
+
+
+def _line(text, *notes):
+    notes = [note for note in notes if note]
+    return '{0} ({1})'.format(text, '; '.join(notes)) if notes else text
+
+
 def group_lines(entries, paths, layout):
     """
-    [(heading, [line, ...])] for entries [(sha, line)]: a group for each
-    service a commit changes (named by its directory's last part, unless two
-    share it), then one for each other top-level path, then UNDEPLOYED for
-    commits that change nothing else. A commit is listed in each of its groups.
+    [(heading, [line, ...])] for entries [(sha, text, status)]: a group for
+    each service a commit changes (named by its directory's last part, unless
+    two share it), then one for each other top-level path, then UNDEPLOYED for
+    commits that change nothing else. A commit is listed in each of its
+    groups, and each of its lines names the other groups ("also ...").
     """
-    groups = {}
-    undeployed = []
-    for sha, line in entries:
-        keys = {layout.group(path) for path in paths[sha]} - {None}
-        if not keys:
-            undeployed.append(line)
-        for key in sorted(keys):
-            groups.setdefault(key, []).append(line)
-    names = [directory.rsplit('/', 1)[-1] for kind, directory in groups if kind == SERVICE]
-    result = []
-    for (kind, directory), lines in sorted(groups.items(),
-                                           key=lambda item: (item[0][0] != SERVICE, item[0][1])):
+    keys_of = {sha: sorted({layout.group(path) for path in paths[sha]} - {None}, key=_group_order)
+               for sha, _, _ in entries}
+    keys = sorted({key for found in keys_of.values() for key in found}, key=_group_order)
+    names = [directory.rsplit('/', 1)[-1] for kind, directory in keys if kind == SERVICE]
+
+    def heading(key):
+        kind, directory = key
         name = directory.rsplit('/', 1)[-1]
-        heading = name if kind == SERVICE and names.count(name) == 1 else directory
-        result.append((_clean(heading), lines))
+        return _clean(name if kind == SERVICE and names.count(name) == 1 else directory)
+
+    groups = {key: [] for key in keys}
+    undeployed = []
+    for sha, text, status in entries:
+        found = keys_of[sha]
+        for key in found:
+            also = [heading(other) for other in found if other != key]
+            groups[key].append(_line(text, status, also and 'also ' + ', '.join(also)))
+        if not found:
+            undeployed.append(_line(text, status))
+    result = [(heading(key), groups[key]) for key in keys]
     if undeployed:
         result.append((UNDEPLOYED, undeployed))
     return result
@@ -710,9 +725,9 @@ def compare_url(settings, plan, rollback):
 def change_lines(plan, indent):
     """The commits grouped by service: headings at `indent`, commits two spaces further in."""
     if plan['changes'] is not None:
-        entries = [(change.sha, change.line()) for change in plan['changes']]
+        entries = [(change.sha, change.text(), change.status()) for change in plan['changes']]
     else:
-        entries = [(sha, '{0} {1}'.format(sha[:12], _clean(subject)))
+        entries = [(sha, '{0} {1}'.format(sha[:12], _clean(subject)), None)
                    for sha, subject in plan['commits']]
     lines = []
     for heading, group in group_lines(entries, plan['paths'], plan['layout']):
