@@ -1,3 +1,25 @@
+Unreleased
+===============================
+- New `rdeploy release <config>` pushes the next release tag
+  (`v<major>.<YYYYMMDD>.<N>`) to a `gitops_repo` that Flux follows by semver
+  tag, after listing what's new since the last release. `--rollback` (with
+  optional `--to <tag>`) tags the previous release's commit instead;
+  `--dry-run` and `--yes` are supported. Tags are signed with `git tag --sign`.
+  It warns about other tags Flux would rank above the new one, refuses a
+  `--to` that isn't older than the current release, and only tags commits on
+  the branch.
+- `rdeploy release` lists each pull request since the last release with who
+  approved it, plus a GitHub compare link, and puts the list in the tag's
+  message. It refuses to tag a commit that reached the branch without a human
+  approval of what was merged, unless the commit only changes image
+  references, and refuses when GitHub can't be reached.
+  `--allow-unreviewed "<reason>"` overrides both and records the reason in
+  the tag. Needs `gh` logged in.
+- New rdeploy.yaml keys: `release_tag_major` (default 1) and
+  `release_image_keys` (default `[image, image.repository, image.registry,
+  image.tag, image.digest]`).
+
+----
 Version 0.7.0, 2026-12-01
 ===============================
 - New `rdeploy task <config> -- <command...>` runs a one-off command as a

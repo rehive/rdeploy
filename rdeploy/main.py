@@ -5,7 +5,7 @@ from importlib.metadata import version as get_version
 from invoke import Argument, Collection, Program
 
 import rdeploy
-from rdeploy import gitops, secret_manager
+from rdeploy import gitops, release, secret_manager
 
 
 def _split(argv):
@@ -95,6 +95,7 @@ def build_namespace():
     namespace.add_collection(
         Collection.from_module(secret_manager, name='secret'))
     namespace.add_collection(Collection.from_module(gitops, name='task'))
+    namespace.add_collection(Collection.from_module(release, name='release'))
     return namespace
 
 
