@@ -1,4 +1,4 @@
-Unreleased
+Version 0.8.0, 2026-12-03
 ===============================
 - New `rdeploy release <config>` pushes the next release tag
   (`v<major>.<YYYYMMDD>.<N>`) to a `gitops_repo` that Flux follows by semver
