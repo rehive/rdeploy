@@ -10,8 +10,9 @@ counts that day's releases from 0. `release_tag_major` in rdeploy.yaml sets
 the major (default 1).
 
 `rdeploy release <config>` lists the pull requests merged on the branch
-since the newest release tag, with who approved each, and after confirmation
-pushes the next tag on the branch's head. Review happens on the pull
+since the newest release tag, grouped by the service directory they change
+(one tag releases the whole repo), with who approved each, and after
+confirmation pushes the next tag on the branch's head. Review happens on the pull
 requests: this is the last look before Flux deploys. It refuses to tag when
 a commit reached the branch without a human approval of what was merged,
 unless the commit only changes image references (an image release a bot
@@ -24,6 +25,7 @@ Flux deploys the highest tag, so a new tag on an older commit rolls back
 without moving or deleting any tag. Tags are signed (`git tag -s`) with your
 own git signing setup.
 """
+import fnmatch
 import json
 import os
 import re
@@ -55,6 +57,15 @@ GITHUB_URL = 'https://github.com/{repo}'
 # matches `image.tag` in Helm values. `release_image_keys` overrides them.
 DEFAULT_IMAGE_KEYS = ('image', 'image.repository', 'image.registry', 'image.tag', 'image.digest')
 YAML_SUFFIXES = ('.yaml', '.yml')
+# A service's directory, as a pattern of path segments (`*` stays within one):
+# a commit is listed under each service whose files it changes.
+# `release_service_dirs` overrides it.
+DEFAULT_SERVICE_DIRS = ('apps/*',)
+# Files Flux never applies. A commit that only changes these (or nothing) is
+# listed last, apart. Patterns match the whole path, and `*` crosses `/`.
+# `release_undeployed_paths` overrides them.
+DEFAULT_UNDEPLOYED_PATHS = ('.github/*', 'docs/*', 'scripts/*', '*.md', 'CODEOWNERS', 'LICENSE')
+UNDEPLOYED = 'Not deployed'
 # Commits per GraphQL query; each brings up to 10 pull requests and their reviews.
 QUERY_CHUNK = 50
 TITLE_MAX = 72
@@ -296,14 +307,26 @@ def _scalar(value):
     return not isinstance(value, (dict, list))
 
 
-def image_only_yaml(old_text, new_text, image_keys):
-    """True if every difference between two YAML files is an image reference's value."""
+def image_changes(old_text, new_text, image_keys):
+    """
+    The new values if every difference between two YAML files is an image
+    reference's value, else None.
+    """
     try:
         old, new = _load_yaml(old_text), _load_yaml(new_text)
-        return all(_is_image_key(path, image_keys) and _scalar(a) and _scalar(b)
-                   for path, a, b in _differences(old, new))
+        values = []
+        for path, a, b in _differences(old, new):
+            if not (_is_image_key(path, image_keys) and _scalar(a) and _scalar(b)):
+                return None
+            values.append(b)
+        return values
     except (yaml.YAMLError, TypeError, ValueError, RecursionError):
-        return False
+        return None
+
+
+def image_only_yaml(old_text, new_text, image_keys):
+    """True if every difference between two YAML files is an image reference's value."""
+    return image_changes(old_text, new_text, image_keys) is not None
 
 
 KEY_LINE = re.compile(r'''^\s*(?:-\s+)?(?P<key>[A-Za-z0-9_.-]+|"[^"\\]*"|'[^']*')\s*:(?:\s|$)''')
@@ -355,29 +378,38 @@ def _yaml_edit(entry):
     return status == 'M' and old_mode == new_mode == '100644' and path.endswith(YAML_SUFFIXES)
 
 
-def classify_diff(repo, sha, image_keys):
+def diff_kind(repo, sha, image_keys):
     """
-    IMAGE_ONLY if the commit (against its first parent) only edits image
-    references in YAML files, NO_CHANGES if it changes no file, else OTHER.
+    (IMAGE_ONLY, new image values) if the commit (against its first parent)
+    only edits image references in YAML files, (NO_CHANGES, []) if it changes
+    no file, else (OTHER, []).
     """
     parent = _first_parent(repo, sha)
     if not parent:
-        return OTHER
+        return OTHER, []
     entries = _changed_files(repo, parent, sha)
     if not entries:
-        return NO_CHANGES
+        return NO_CHANGES, []
     if not all(_yaml_edit(entry) for entry in entries):
-        return OTHER
+        return OTHER, []
     diff = _run(['git', 'diff', '--unified=0', '--no-color', '--no-ext-diff', '--no-renames',
                  parent, sha], cwd=repo, capture=True)
     if not all(_image_line(line, image_keys) for line in _changed_lines(diff)):
-        return OTHER
+        return OTHER, []
+    images = []
     for _, _, old_blob, new_blob, _, _ in entries:
         old = _run(['git', 'cat-file', 'blob', old_blob], cwd=repo, capture=True)
         new = _run(['git', 'cat-file', 'blob', new_blob], cwd=repo, capture=True)
-        if not image_only_yaml(old, new, image_keys):
-            return OTHER
-    return IMAGE_ONLY
+        values = image_changes(old, new, image_keys)
+        if values is None:
+            return OTHER, []
+        images += values
+    return IMAGE_ONLY, images
+
+
+def classify_diff(repo, sha, image_keys):
+    """IMAGE_ONLY, NO_CHANGES or OTHER: see diff_kind."""
+    return diff_kind(repo, sha, image_keys)[0]
 
 
 def _prefetch_blobs(repo, shas):
@@ -421,16 +453,34 @@ def _actor(actor):
     return login + '[bot]' if actor.get('__typename') == 'Bot' and not login.endswith('[bot]') else login
 
 
+def _short_image(value):
+    """An image value as it's worth reading: no registry or org, ids cut to 12 characters."""
+    text = str(value).rsplit('/', 1)[-1]
+    return _clean(re.sub(r'([0-9a-f]{12})[0-9a-f]+', r'\1', text), limit=40)
+
+
+def _short_images(values, most=3):
+    shown = []
+    for value in values:
+        short = _short_image(value) if value is not None else ''
+        if short and short not in shown:
+            shown.append(short)
+    if len(shown) > most:
+        shown[most - 1:] = ['{0} more'.format(len(shown) - most + 1)]
+    return ' and '.join(shown)
+
+
 class Change:
     """A commit on the branch since the last release, and how it got there."""
 
-    def __init__(self, sha, subject, pr=None, approvers=(), earlier=(), diff=None):
+    def __init__(self, sha, subject, pr=None, approvers=(), earlier=(), diff=None, images=()):
         self.sha = sha
         self.subject = subject
         self.pr = pr
         self.approvers = list(approvers)
         self.earlier = list(earlier)
         self.diff = diff
+        self.images = list(images)
 
     @property
     def name(self):
@@ -445,6 +495,9 @@ class Change:
         if self.approvers:
             return 'approved by ' + ', '.join(_clean(login) for login in self.approvers)
         how = ('merged by ' + _actor(self.pr.get('mergedBy'))) if self.pr else 'no pull request'
+        images = _short_images(self.images) if self.diff == IMAGE_ONLY else ''
+        if images:
+            return '{0}: {1}, {2}'.format(self.diff, images, how)
         if self.diff in (IMAGE_ONLY, NO_CHANGES):
             return '{0}, {1}'.format(self.diff, how)
         status = 'NOT APPROVED, ' + how
@@ -453,10 +506,9 @@ class Change:
                 ', '.join(_clean(login) for login in self.earlier))
         return status
 
-    def line(self):
+    def text(self):
         title = (self.pr.get('title') if self.pr else None) or self.subject
-        return '{name} {title} ({status})'.format(name=self.name, title=_clean(title),
-                                                  status=self.status())
+        return '{name} {title}'.format(name=self.name, title=_clean(title))
 
 
 def check_changes(repo, settings, commits, image_keys):
@@ -470,7 +522,7 @@ def check_changes(repo, settings, commits, image_keys):
     unapproved = [change for change in changes if not change.approvers]
     _prefetch_blobs(repo, [change.sha for change in unapproved])
     for change in unapproved:
-        change.diff = classify_diff(repo, change.sha, image_keys)
+        change.diff, change.images = diff_kind(repo, change.sha, image_keys)
     return changes
 
 
@@ -484,6 +536,93 @@ def image_keys_setting(config_dict):
         raise ReleaseError('release_image_keys must be a list of dotted YAML key paths,'
                            ' e.g. [image, image.tag].')
     return tuple(tuple(key.strip('.').split('.')) for key in keys)
+
+
+# Grouping by service
+#####################
+SERVICE, OTHER_PATH = 'service', 'other'
+
+
+class Layout:
+    """Where a config repo keeps each service's files, and which files Flux never applies."""
+
+    def __init__(self, service_dirs=DEFAULT_SERVICE_DIRS, undeployed=DEFAULT_UNDEPLOYED_PATHS):
+        self.service_dirs = [tuple(pattern.strip('/').split('/')) for pattern in service_dirs]
+        self.undeployed = tuple(undeployed)
+
+    def group(self, path):
+        """
+        (SERVICE, its directory) for a file in a service directory, else
+        (OTHER_PATH, its top-level directory or file); None if Flux never applies it.
+        """
+        parts = path.split('/')
+        for pattern in self.service_dirs:
+            if len(parts) > len(pattern) and all(
+                    fnmatch.fnmatchcase(part, segment) for part, segment in zip(parts, pattern)):
+                return SERVICE, '/'.join(parts[:len(pattern)])
+        if any(fnmatch.fnmatchcase(path, pattern) for pattern in self.undeployed):
+            return None
+        return OTHER_PATH, parts[0] + ('/' if len(parts) > 1 else '')
+
+
+def _patterns(config_dict, key, default):
+    patterns = config_dict.get(key)
+    if patterns is None:
+        return tuple(default)
+    if (not isinstance(patterns, (list, tuple))
+            or not all(isinstance(p, str) and p.strip('/') for p in patterns)):
+        raise ReleaseError('{0} must be a list of path patterns, e.g. [{1}].'.format(
+            key, ', '.join(default)))
+    return tuple(patterns)
+
+
+def layout_setting(config_dict):
+    """A Layout from `release_service_dirs` and `release_undeployed_paths`, or the defaults."""
+    return Layout(_patterns(config_dict, 'release_service_dirs', DEFAULT_SERVICE_DIRS),
+                  _patterns(config_dict, 'release_undeployed_paths', DEFAULT_UNDEPLOYED_PATHS))
+
+
+def _group_order(key):
+    kind, directory = key
+    return kind != SERVICE, directory
+
+
+def _line(text, *notes):
+    notes = [note for note in notes if note]
+    return '{0} ({1})'.format(text, '; '.join(notes)) if notes else text
+
+
+def group_lines(entries, paths, layout):
+    """
+    [(heading, [line, ...])] for entries [(sha, text, status)]: a group for
+    each service a commit changes (named by its directory's last part, unless
+    two share it), then one for each other top-level path, then UNDEPLOYED for
+    commits that change nothing else. A commit is listed in each of its
+    groups, and each of its lines names the other groups ("also ...").
+    """
+    keys_of = {sha: sorted({layout.group(path) for path in paths[sha]} - {None}, key=_group_order)
+               for sha, _, _ in entries}
+    keys = sorted({key for found in keys_of.values() for key in found}, key=_group_order)
+    names = [directory.rsplit('/', 1)[-1] for kind, directory in keys if kind == SERVICE]
+
+    def heading(key):
+        kind, directory = key
+        name = directory.rsplit('/', 1)[-1]
+        return _clean(name if kind == SERVICE and names.count(name) == 1 else directory)
+
+    groups = {key: [] for key in keys}
+    undeployed = []
+    for sha, text, status in entries:
+        found = keys_of[sha]
+        for key in found:
+            also = [heading(other) for other in found if other != key]
+            groups[key].append(_line(text, status, also and 'also ' + ', '.join(also)))
+        if not found:
+            undeployed.append(_line(text, status))
+    result = [(heading(key), groups[key]) for key in keys]
+    if undeployed:
+        result.append((UNDEPLOYED, undeployed))
+    return result
 
 
 # git
@@ -510,8 +649,21 @@ def _commits(repo, rng):
     return [tuple(line.partition(' ')[0::2]) for line in out.splitlines()]
 
 
-def plan_release(repo, settings, rollback=False, to=None, major=DEFAULT_MAJOR, now=None):
-    """What to tag: a dict with tag, commit, current (tag) and the commits it adds or undoes."""
+def _changed_paths(repo, sha):
+    """The paths a commit changes against its first parent (all of them for a first commit)."""
+    parent = _first_parent(repo, sha)
+    if parent:
+        return [entry[5] for entry in _changed_files(repo, parent, sha)]
+    out = _run(['git', 'ls-tree', '-r', '-z', '--name-only', sha], cwd=repo, capture=True)
+    return [path for path in out.split('\0') if path]
+
+
+def plan_release(repo, settings, rollback=False, to=None, major=DEFAULT_MAJOR, now=None,
+                 layout=None):
+    """
+    What to tag: a dict with tag, commit, current (tag), the commits it adds
+    or undoes, and the paths each changes.
+    """
     tags = _git(repo, 'tag', '--list').split()
     ordered = release_tags(tags)
     head = _git(repo, 'rev-parse', 'origin/' + settings.branch)
@@ -551,6 +703,8 @@ def plan_release(repo, settings, rollback=False, to=None, major=DEFAULT_MAJOR, n
         'current': current,
         'back_to': back_to,
         'commits': commits,
+        'paths': {sha: _changed_paths(repo, sha) for sha, _ in commits},
+        'layout': layout or Layout(),
         'changes': None,
         'github_error': None,
         'higher': higher_tags(tags, tag),
@@ -568,10 +722,18 @@ def compare_url(settings, plan, rollback):
     return (GITHUB_URL + '/compare/{base}...{head}').format(repo=settings.repo, base=base, head=head)
 
 
-def change_lines(plan):
+def change_lines(plan, indent):
+    """The commits grouped by service: headings at `indent`, commits two spaces further in."""
     if plan['changes'] is not None:
-        return [change.line() for change in plan['changes']]
-    return ['{0} {1}'.format(sha[:12], _clean(subject)) for sha, subject in plan['commits']]
+        entries = [(change.sha, change.text(), change.status()) for change in plan['changes']]
+    else:
+        entries = [(sha, '{0} {1}'.format(sha[:12], _clean(subject)), None)
+                   for sha, subject in plan['commits']]
+    lines = []
+    for heading, group in group_lines(entries, plan['paths'], plan['layout']):
+        lines.append(indent + heading)
+        lines += [indent + '  ' + line for line in group]
+    return lines or [indent + '(no commits)']
 
 
 def describe(settings, plan, rollback):
@@ -582,7 +744,7 @@ def describe(settings, plan, rollback):
             back=plan['back_to'], commit=plan['commit'][:12]))
     else:
         lines.append('New on {branch} since then:'.format(branch=settings.branch))
-    lines += ['  ' + line for line in change_lines(plan)] or ['  (no commits)']
+    lines += change_lines(plan, '  ')
     if plan.get('github_error'):
         lines.append("  (Couldn't check approvals on GitHub: {0})".format(plan['github_error']))
     compare = compare_url(settings, plan, rollback)
@@ -616,7 +778,7 @@ def tag_message(settings, plan, rollback, reason=None):
     if reason:
         lines += ['Unreviewed changes allowed: ' + _clean(reason, limit=500), '']
     lines.append('Undoes:' if rollback else 'Changes:')
-    lines += change_lines(plan) or ['(no commits)']
+    lines += change_lines(plan, '')
     if plan.get('github_error'):
         lines.append("(Approvals not checked: {0})".format(plan['github_error']))
     compare = compare_url(settings, plan, rollback)
@@ -626,7 +788,8 @@ def tag_message(settings, plan, rollback, reason=None):
 
 
 def make_release(settings, rollback=False, to=None, yes=False, dry_run=False,
-                 major=DEFAULT_MAJOR, now=None, allow_unreviewed=None, image_keys=None):
+                 major=DEFAULT_MAJOR, now=None, allow_unreviewed=None, image_keys=None,
+                 layout=None):
     if allow_unreviewed is not None and not allow_unreviewed.strip():
         raise ReleaseError('--allow-unreviewed needs a reason, e.g. --allow-unreviewed'
                            ' "incident 123: hotfix reviewed after merge".')
@@ -636,7 +799,7 @@ def make_release(settings, rollback=False, to=None, yes=False, dry_run=False,
         repo = os.path.join(workdir, 'repo')
         print('Cloning {repo} ({branch})...'.format(repo=settings.repo, branch=settings.branch))
         clone_with_tags(settings, repo)
-        plan = plan_release(repo, settings, rollback, to, major, now)
+        plan = plan_release(repo, settings, rollback, to, major, now, layout)
         try:
             plan['changes'] = check_changes(repo, settings, plan['commits'], image_keys)
         except GithubError as err:
@@ -692,7 +855,8 @@ def release(ctx, config, rollback=False, to=None, yes=False, dry_run=False, allo
     major = int(settings.config_dict.get('release_tag_major', DEFAULT_MAJOR))
     try:
         image_keys = image_keys_setting(settings.config_dict)
+        layout = layout_setting(settings.config_dict)
         make_release(settings, rollback=rollback, to=to, yes=yes, dry_run=dry_run, major=major,
-                     allow_unreviewed=allow_unreviewed, image_keys=image_keys)
+                     allow_unreviewed=allow_unreviewed, image_keys=image_keys, layout=layout)
     except (ReleaseError, GitopsError) as err:
         sys.exit(str(err))

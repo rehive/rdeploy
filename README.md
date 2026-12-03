@@ -351,8 +351,9 @@ limit who can create tags, so a stray tag can't stall releases.
 1. clones the config's `gitops_repo` (branch `gitops_branch`, default `main`)
    with its tags,
 2. lists the commits on the branch since the newest release tag (refusing
-   when there are none), one line each: the pull request that merged it and
-   who approved it, then a link to GitHub's compare view,
+   when there are none), grouped by the service they change, one line each:
+   the pull request that merged it and who approved it, then a link to
+   GitHub's compare view,
 3. refuses to go on if a commit reached the branch without a human approval
    (see below),
 4. asks before going on (`--yes` skips the question),
@@ -364,11 +365,46 @@ limit who can create tags, so a stray tag can't stall releases.
 my-org/gitops-production (production)
 Released now: v1.20261202.0
 New on main since then:
-  #14 Raise example-service memory to 1Gi (approved by alice)
-  #12 Release example-service 2222222 (image only, merged by release-bot[bot])
+  example-service
+    #12 Release example-service 2222222 (image only: 2222222, merged by release-bot[bot])
+  other-service
+    #14 Raise other-service memory to 1Gi (approved by alice)
+  Not deployed
+    #15 CI: pin kustomize (approved by bob)
 Compare: https://github.com/my-org/gitops-production/compare/v1.20261202.0...cfaff8f01986
 Next tag: v1.20261203.0 on cfaff8f01986
 ```
+
+### Grouped by service
+
+One tag releases everything merged since the last one, for every service in
+the repo, so the list is grouped by service: a release of one service shows
+plainly when another team's change goes out with it. A commit is listed under
+each service whose directory it changes (`apps/<service>/` by default), and
+under the top-level directory or file for anything else Flux may apply
+(`clusters/`, or `apps/` itself for `apps/kustomization.yaml`). When a commit
+is listed more than once, each line names its other groups:
+
+```
+  example-service
+    #20 Chart 1.6.0 for all services (approved by alice; also other-service)
+  other-service
+    #20 Chart 1.6.0 for all services (approved by alice; also example-service)
+```
+
+A commit that
+only changes files Flux never applies (CI, scripts, docs, Markdown) goes under
+"Not deployed", last. The tag's message, `--dry-run` and `--rollback` use the
+same grouping.
+
+The layout is set in the config: `release_service_dirs` is a list of service
+directory patterns, where `*` matches one directory
+(default `[apps/*]`; `[clusters/*/apps/*]` names a service by its last
+directory). `release_undeployed_paths` lists the files Flux never applies, as
+patterns matched against the whole path, where `*` also matches `/`
+(default `[.github/*, docs/*, scripts/*, '*.md', CODEOWNERS, LICENSE]`). Keep
+that list to files no Flux Kustomization reads, because readers skip what's
+listed under "Not deployed".
 
 ### Review happens on the pull requests
 
@@ -410,7 +446,9 @@ the changed key's path, with list positions left out. The default,
 `[image, image.repository, image.registry, image.tag, image.digest]`, covers
 Helm's `image.tag` and a container's `image:`. Set `release_image_keys` in the
 config to change them, for example `[images.newTag, images.digest]` for
-kustomize's `images:`.
+kustomize's `images:`. An image-only line shows the new values it sets, read
+from the diff rather than the title, without the registry and with long ids
+cut to 12 characters (`image only: 2222222`).
 
 Set up signing to match the keys your GitRepository's `verify` Secret holds:
 for SSH keys (`.sshpub`), `git config --global gpg.format ssh` and
@@ -517,6 +555,8 @@ configs:
 | `gitops_direct_push` | `rdeploy task` pushes straight to `gitops_branch` instead of opening a pull request (default: `true` for the `staging` config, `false` otherwise) |
 | `release_tag_major` | The major of `rdeploy release`'s tags, `v<major>.<YYYYMMDD>.<N>` (default `1`) |
 | `release_image_keys` | YAML keys whose values are image references, as dotted paths: `rdeploy release` lets commits that only change these through without a human approval (default `[image, image.repository, image.registry, image.tag, image.digest]`) |
+| `release_service_dirs` | Where each service's files are, as directory patterns: `rdeploy release` groups commits by the service they change (default `[apps/*]`) |
+| `release_undeployed_paths` | Files Flux never applies, as path patterns: `rdeploy release` lists commits that only change these under "Not deployed" (default `[.github/*, docs/*, scripts/*, '*.md', CODEOWNERS, LICENSE]`) |
 
 #### Charts in Artifact Registry
 
