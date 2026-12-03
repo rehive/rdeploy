@@ -1,4 +1,4 @@
-Unreleased
+Version 0.8.1, 2026-12-03
 ===============================
 - `rdeploy release` groups the list by the service each commit changes
   (`apps/<service>/`), since one tag releases every service in the repo. A
