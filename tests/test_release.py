@@ -326,7 +326,8 @@ class TestReviewCheck:
             'Release v1.20261203.0',
             '',
             'Changes:',
-            '#14 Raise memory (approved by alice)',
+            'example-service',
+            '  #14 Raise memory (approved by alice)',
             '',
             'Compare: https://github.com/my-org/gitops-production/compare/v1.20261202.0...' + sha[:12],
         ]
@@ -335,7 +336,8 @@ class TestReviewCheck:
         sha = commit(origin, 'Release example-service', {VALUES_PATH: new_image()})
         github.merged(sha, 12, 'Release example-service 2222222', merged_by=BOT)
         release.make_release(settings, yes=True, now=NOW)
-        assert ('#12 Release example-service 2222222 (image only, merged by release-bot[bot])'
+        assert ('    #12 Release example-service 2222222'
+                ' (image only: 2222222@sha256:bbbb, merged by release-bot[bot])'
                 in capsys.readouterr().out)
         assert 'v1.20261203.0' in remote_tags(origin)
 
@@ -362,7 +364,7 @@ class TestReviewCheck:
     def test_image_only_without_a_pull_request(self, origin, settings, released, capsys):
         commit(origin, 'Release', {VALUES_PATH: new_image()})
         release.make_release(settings, yes=True, now=NOW)
-        assert '(image only, no pull request)' in capsys.readouterr().out
+        assert '(image only: 2222222@sha256:bbbb, no pull request)' in capsys.readouterr().out
 
     def test_pull_request_into_another_branch_doesnt_count(self, origin, settings, github, released):
         sha = commit(origin, 'Raise memory', {VALUES_PATH: VALUES.replace('512Mi', '1Gi')})
@@ -394,7 +396,8 @@ class TestReviewCheck:
         message = tag_message(origin, 'v1.20261203.0').splitlines()
         assert message[:5] == ['Release v1.20261203.0', '', 'Unreviewed changes allowed: incident 42: hotfix',
                                '', 'Changes:']
-        assert message[5] == '#15 Raise memory (NOT APPROVED, merged by release-bot[bot])'
+        assert message[5:7] == ['example-service',
+                                '  #15 Raise memory (NOT APPROVED, merged by release-bot[bot])']
 
     def test_allow_unreviewed_needs_a_reason(self, origin, settings, released):
         with pytest.raises(ReleaseError, match='needs a reason'):
@@ -433,7 +436,7 @@ class TestReviewCheck:
         github.merged(sha, 21, 'Bump\x1b[2K\r  #20 Fine (approved by alice)‮' + 'x' * 80,
                       approved_by=['alice'])
         release.make_release(settings, dry_run=True, now=NOW)
-        line = [l for l in capsys.readouterr().out.splitlines() if l.startswith('  #21')][0]
+        line = [l for l in capsys.readouterr().out.splitlines() if l.startswith('    #21')][0]
         assert '\x1b' not in line and '\r' not in line and '‮' not in line
         assert line.endswith('... (approved by alice)')
 
@@ -450,8 +453,8 @@ class TestRollbackView:
         assert ('Compare: https://github.com/my-org/gitops-production/compare/'
                 'v1.20261202.0...v1.20261202.1') in out
         message = tag_message(origin, 'v1.20261203.0').splitlines()
-        assert message[:4] == ['Roll back to v1.20261202.0', '', 'Undoes:',
-                               '#15 Raise memory (NOT APPROVED, merged by release-bot[bot])']
+        assert message[:5] == ['Roll back to v1.20261202.0', '', 'Undoes:', 'example-service',
+                               '  #15 Raise memory (NOT APPROVED, merged by release-bot[bot])']
         assert remote_tags(origin)['v1.20261203.0'] == released
 
     def test_rolls_back_when_github_is_down(self, origin, settings, github, released, capsys):
@@ -617,3 +620,168 @@ class TestClassifyDiff:
     def test_comment_like_line_in_a_block(self, origin):
         before = 'command: |\n  echo hi\n  # tag: 1\n'
         assert self.classify(origin, before, before.replace('# tag: 1', '# tag: 2')) == release.OTHER
+
+
+# Grouping by service
+#####################
+OTHER_SERVICE_PATH = 'apps/other-service/values.yaml'
+
+
+def listed(out):
+    """The lines between 'New on main since then:' and 'Compare:'."""
+    return out.split('New on main since then:\n')[1].split('Compare:')[0].splitlines()
+
+
+class TestGroups:
+    def test_groups_by_service(self, origin, settings, github, released, capsys):
+        a = commit(origin, 'Release example-service', {VALUES_PATH: new_image()})
+        github.merged(a, 12, 'Release example-service 2222222', merged_by=BOT)
+        b = commit(origin, 'Raise memory', {OTHER_SERVICE_PATH: VALUES.replace('512Mi', '1Gi')})
+        github.merged(b, 14, 'Raise other-service memory to 1Gi', approved_by=['alice'])
+        c = commit(origin, 'CI', {'.github/workflows/check.yaml': 'on: push\n'})
+        github.merged(c, 15, 'CI: pin kustomize', approved_by=['bob'])
+        release.make_release(settings, dry_run=True, now=NOW)
+        assert listed(capsys.readouterr().out) == [
+            '  example-service',
+            '    #12 Release example-service 2222222'
+            ' (image only: 2222222@sha256:bbbb, merged by release-bot[bot])',
+            '  other-service',
+            '    #14 Raise other-service memory to 1Gi (approved by alice)',
+            '  Not deployed',
+            '    #15 CI: pin kustomize (approved by bob)',
+        ]
+
+    def test_a_commit_is_listed_in_each_group_it_changes(self, origin, settings, github, released):
+        both = commit(origin, 'Both', {VALUES_PATH: VALUES.replace('512Mi', '1Gi'),
+                                       OTHER_SERVICE_PATH: VALUES, 'README.md': 'notes\n'})
+        github.merged(both, 16, 'Raise memory everywhere', approved_by=['alice'])
+        cluster = commit(origin, 'Cluster', {'clusters/example/sync.yaml': 'kind: Kustomization\n',
+                                             'apps/kustomization.yaml': 'resources: []\n'})
+        github.merged(cluster, 17, 'Add a cluster', approved_by=['bob'])
+        release.make_release(settings, yes=True, now=NOW)
+        message = tag_message(origin, 'v1.20261203.0').splitlines()
+        assert message[2:12] == [
+            'Changes:',
+            'example-service',
+            '  #16 Raise memory everywhere (approved by alice)',
+            'other-service',
+            '  #16 Raise memory everywhere (approved by alice)',
+            'apps/',                                    # outside any service, but Flux may apply it
+            '  #17 Add a cluster (approved by bob)',
+            'clusters/',
+            '  #17 Add a cluster (approved by bob)',
+            '',
+        ]
+        assert 'Not deployed' not in message   # README.md came with deployed files
+
+    def test_a_commit_without_changes_isnt_deployed(self, origin, settings, github, released,
+                                                    capsys):
+        sha = commit(origin, 'Nothing')
+        github.merged(sha, 18, 'Nothing', merged_by=BOT)
+        release.make_release(settings, dry_run=True, now=NOW)
+        assert listed(capsys.readouterr().out) == [
+            '  Not deployed', '    #18 Nothing (no file changes, merged by release-bot[bot])']
+
+    def test_groups_when_github_is_down(self, origin, settings, github, released, capsys):
+        sha = commit(origin, 'Release', {VALUES_PATH: new_image()})
+        github.error = 'HTTP 502'
+        release.make_release(settings, dry_run=True, now=NOW)
+        assert listed(capsys.readouterr().out)[:2] == ['  example-service', '    {0} Release'.format(sha[:12])]
+
+    def test_rollback_groups_what_it_undoes(self, origin, settings, github, released, capsys):
+        sha = commit(origin, 'Raise memory', {OTHER_SERVICE_PATH: VALUES})
+        github.merged(sha, 19, 'Add other-service', approved_by=['alice'])
+        tag(origin, 'v1.20261202.1', sha)
+        release.make_release(settings, rollback=True, dry_run=True, now=NOW)
+        out = capsys.readouterr().out
+        assert out.split('Undoes:\n')[1].splitlines()[:2] == [
+            '  other-service', '    #19 Add other-service (approved by alice)']
+
+    def test_first_release_reads_every_file(self, origin, settings, github):
+        head = commit(origin, 'only', {VALUES_PATH: VALUES, 'README.md': 'notes\n'})
+        github.merged(head, 1, 'First', approved_by=['alice'])
+        plan = release.make_release(settings, dry_run=True, now=NOW)
+        assert sorted(plan['paths'][head]) == ['README.md', VALUES_PATH]
+
+    def test_configured_service_dirs(self, origin, settings, github, released, capsys):
+        sha = commit(origin, 'x', {'services/example-api/deploy.yaml': 'a: 1\n'})
+        github.merged(sha, 20, 'Change example-api', approved_by=['alice'])
+        layout = release.layout_setting({'release_service_dirs': ['services/*']})
+        release.make_release(settings, dry_run=True, now=NOW, layout=layout)
+        assert listed(capsys.readouterr().out) == [
+            '  example-api', '    #20 Change example-api (approved by alice)']
+
+
+class TestLayout:
+    @pytest.mark.parametrize('path, group', [
+        ('apps/example-service/values.yaml', ('service', 'apps/example-service')),
+        ('apps/example-service/tasks/job.yaml', ('service', 'apps/example-service')),
+        ('apps/example-service/README.md', ('service', 'apps/example-service')),
+        ('apps/kustomization.yaml', ('other', 'apps/')),
+        ('clusters/example/flux-system/sync.yaml', ('other', 'clusters/')),
+        ('kustomization.yaml', ('other', 'kustomization.yaml')),
+        ('.github/workflows/check.yaml', None),
+        ('scripts/check.sh', None),
+        ('docs/releasing.txt', None),
+        ('clusters/example/NOTES.md', None),
+        ('README.md', None),
+        ('CODEOWNERS', None),
+    ])
+    def test_group(self, path, group):
+        assert release.Layout().group(path) == group
+
+    def test_nested_service_dirs(self):
+        layout = release.layout_setting({'release_service_dirs': ['clusters/*/apps/*/']})
+        assert layout.group('clusters/example/apps/example-service/values.yaml') == (
+            'service', 'clusters/example/apps/example-service')
+        assert layout.group('clusters/example/sync.yaml') == ('other', 'clusters/')
+
+    def test_same_name_in_two_service_dirs(self):
+        layout = release.layout_setting({'release_service_dirs': ['apps/*', 'jobs/*']})
+        paths = {'a': ['apps/example-service/values.yaml', 'jobs/example-service/job.yaml'],
+                 'b': ['apps/other-service/values.yaml']}
+        assert release.group_lines([('a', 'A'), ('b', 'B')], paths, layout) == [
+            ('apps/example-service', ['A']), ('other-service', ['B']), ('jobs/example-service', ['A'])]
+
+    def test_no_undeployed_paths(self):
+        layout = release.layout_setting({'release_undeployed_paths': []})
+        assert layout.group('README.md') == ('other', 'README.md')
+
+    @pytest.mark.parametrize('config', [
+        {'release_service_dirs': 'apps/*'}, {'release_service_dirs': ['']},
+        {'release_undeployed_paths': [3]}, {'release_undeployed_paths': ['/']},
+    ])
+    def test_bad_setting(self, config):
+        with pytest.raises(ReleaseError, match=next(iter(config))):
+            release.layout_setting(config)
+
+    def test_bad_setting_from_the_command(self, tmp_path, monkeypatch):
+        (tmp_path / 'rdeploy.yaml').write_text(
+            "version: '3'\nconfigs:\n  production:\n    project_name: s\n"
+            "    gitops_repo: my-org/gitops-production\n    release_service_dirs: apps\n")
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(SystemExit, match='release_service_dirs'):
+            release.release(Context(), 'production')
+
+
+class TestShortImage:
+    @pytest.mark.parametrize('value, short', [
+        ('2222222', '2222222'),
+        (2222222, '2222222'),
+        ('registry.example.com/my-org/example-service:1.4.2', 'example-service:1.4.2'),
+        ('registry.example.com/my-org/example-service@sha256:' + 'ab' * 32,
+         'example-service@sha256:abababababab'),
+        ('f' * 40, 'f' * 12),
+    ])
+    def test_short_image(self, value, short):
+        assert release._short_image(value) == short
+
+    def test_several_images(self):
+        assert release._short_images(['a:1', 'b:2', 'a:1', None, '']) == 'a:1 and b:2'
+        assert release._short_images(['a:1', 'b:2', 'c:3']) == 'a:1 and b:2 and c:3'
+        assert release._short_images(['a:1', 'b:2', 'c:3', 'd:4']) == 'a:1 and b:2 and 2 more'
+
+    def test_removed_image_key(self, origin, settings, released, capsys):
+        commit(origin, 'Release', {VALUES_PATH: VALUES.replace('  tag: 1111111@sha256:aaaa\n', '')})
+        release.make_release(settings, dry_run=True, now=NOW)
+        assert '(image only, no pull request)' in capsys.readouterr().out

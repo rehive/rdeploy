@@ -1,3 +1,18 @@
+Unreleased
+===============================
+- `rdeploy release` groups the list by the service each commit changes
+  (`apps/<service>/`), since one tag releases every service in the repo. A
+  commit is listed under each service it changes; anything else Flux may
+  apply is grouped by top-level path, and commits that only change CI,
+  scripts or docs go under "Not deployed". The tag's message, `--dry-run`
+  and `--rollback` use the same grouping.
+- Image-only lines show the new image values, read from the diff
+  (`image only: 2222222`).
+- New rdeploy.yaml keys: `release_service_dirs` (default `[apps/*]`) and
+  `release_undeployed_paths` (default `[.github/*, docs/*, scripts/*, '*.md',
+  CODEOWNERS, LICENSE]`).
+
+----
 Version 0.8.0, 2026-12-03
 ===============================
 - New `rdeploy release <config>` pushes the next release tag
