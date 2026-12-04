@@ -830,3 +830,180 @@ def test_lists_releases_still_on_their_way(origin, settings, capsys, monkeypatch
     assert out.index('Next tag:') < out.index('Not in this release') < out.index('Dry run')
     release.make_release(settings, dry_run=True, now=NOW)
     assert 'Not in this release' not in capsys.readouterr().out
+
+
+# Approve first, then wait
+##########################
+SERVICE_SHA = '2222222' + 'a' * 33
+
+
+class Waiting:
+    """Stands in for release_wait: the service's commit is on its way; `arrive` lands it."""
+
+    def __init__(self, monkeypatch, origin, arrive):
+        from rdeploy import release_wait
+        self.waited = 0
+        self.notes = []
+        self.prompts = []
+        self.flight_excludes = []
+        pending = release_wait.Pending(type('S', (), {
+            'settings': type('T', (), {'service': 'example-service'})(), 'branch': 'main'})(),
+            SERVICE_SHA, 'Waiting for CI on 2222222aaaaa: Build')
+
+        def wait_for(waiting, timeout, **kwargs):
+            assert waiting is pending
+            self.waited += 1
+            arrive()
+            return True
+
+        def in_flight_lines(settings, exclude=None):
+            self.flight_excludes.append(exclude)
+            return []
+        monkeypatch.setattr(release_wait, 'pending', lambda settings: pending)
+        monkeypatch.setattr(release_wait, 'wait_for', wait_for)
+        monkeypatch.setattr(release_wait, 'notify', self.notes.append)
+        monkeypatch.setattr(release_wait, 'in_flight_lines', in_flight_lines)
+        monkeypatch.setattr(release, 'confirm', self.prompts.append)
+
+
+def release_pr(origin, github, values=None, path=VALUES_PATH, number=40):
+    sha = commit(origin, 'Release example-service', {path: values or new_image()})
+    github.merged(sha, number, 'Release example-service 2222222', merged_by=BOT)
+    return sha
+
+
+class TestApproveFirst:
+    def test_asks_once_then_pushes_when_its_release_arrives(self, origin, settings, github,
+                                                             released, monkeypatch, capsys):
+        sha = None
+
+        def arrive():
+            nonlocal sha
+            sha = release_pr(origin, github)
+        fake = Waiting(monkeypatch, origin, arrive)
+        release.make_release(settings, now=NOW, wait=True, check_in_flight=True)
+        out = capsys.readouterr().out
+        assert len(fake.prompts) == 1 and 'once it arrives' in fake.prompts[0]
+        assert out.index('Next tag: v1.20261203.0, once the commit below arrives') < out.index(
+            'Also in this release, once it arrives: example-service 2222222aaaaa (newest on main).'
+            ' Waiting for CI')
+        assert 'Not in what you approved' not in out
+        assert remote_tags(origin)['v1.20261203.0'] == sha
+        assert fake.flight_excludes == ['example-service']
+        assert fake.notes == ['Pushed v1.20261203.0']
+
+    def test_shows_whats_on_the_branch_before_asking(self, origin, settings, github, released,
+                                                    monkeypatch, capsys):
+        other = commit(origin, 'Raise memory', {'apps/other/values.yaml': 'a: 1\n'})
+        github.merged(other, 39, 'Raise memory', approved_by=['reviewer'])
+        fake = Waiting(monkeypatch, origin, lambda: release_pr(origin, github))
+        release.make_release(settings, now=NOW, wait=True)
+        out = capsys.readouterr().out
+        assert out.index('#39 Raise memory') < out.index('Also in this release')
+        assert len(fake.prompts) == 1
+        assert 'v1.20261203.0' in remote_tags(origin)
+
+    def test_asks_again_when_something_else_lands(self, origin, settings, github, released,
+                                                  monkeypatch, capsys):
+        def arrive():
+            release_pr(origin, github)
+            other = commit(origin, 'Raise memory', {VALUES_PATH: new_image().replace('512Mi', '1Gi')})
+            github.merged(other, 41, 'Raise memory', approved_by=['reviewer'])
+        fake = Waiting(monkeypatch, origin, arrive)
+        release.make_release(settings, now=NOW, wait=True)
+        out = capsys.readouterr().out
+        assert 'Not in what you approved:\n  #41 Raise memory (not image only)' in out
+        assert len(fake.prompts) == 2 and fake.prompts[1].startswith('Push v1.20261203.0 with these?')
+        assert fake.notes[0].startswith('Something else landed')
+
+    def test_another_services_image_asks_again(self, origin, settings, github, released,
+                                               monkeypatch, capsys):
+        added = commit(origin, 'Add other', {'apps/other/values.yaml': VALUES})
+        github.merged(added, 38, 'Add other', approved_by=['reviewer'])
+
+        def arrive():
+            release_pr(origin, github)
+            other = commit(origin, 'Release other', {'apps/other/values.yaml': new_image()})
+            github.merged(other, 42, 'Release other 2222222', merged_by=BOT)
+        fake = Waiting(monkeypatch, origin, arrive)
+        release.make_release(settings, now=NOW, wait=True)
+        out = capsys.readouterr().out
+        assert ('Not in what you approved:\n'
+                '  #42 Release other 2222222 (changes more than example-service images)\n') in out
+        assert len(fake.prompts) == 2
+        assert 'v1.20261203.0' in remote_tags(origin)
+
+    def test_a_release_in_the_meantime_asks_again(self, origin, settings, github, released,
+                                                  monkeypatch, capsys):
+        def arrive():
+            sha = release_pr(origin, github)
+            tag(origin, 'v1.20261203.0', sha)
+        fake = Waiting(monkeypatch, origin, arrive)
+        with pytest.raises(ReleaseError, match='Nothing new'):
+            release.make_release(settings, now=NOW, wait=True)
+        assert fake.notes[0].startswith('Stopped, nothing tagged')
+
+    def test_yes_never_asks(self, origin, settings, github, released, monkeypatch):
+        def arrive():
+            release_pr(origin, github)
+            other = commit(origin, 'Raise memory', {VALUES_PATH: new_image().replace('512Mi', '1Gi')})
+            github.merged(other, 41, 'Raise memory', approved_by=['reviewer'])
+        fake = Waiting(monkeypatch, origin, arrive)
+        release.make_release(settings, now=NOW, wait=True, yes=True)
+        assert fake.prompts == []
+        assert 'v1.20261203.0' in remote_tags(origin)
+
+    def test_refuses_unreviewed_changes_before_waiting(self, origin, settings, github, released,
+                                                       monkeypatch):
+        commit(origin, 'Raise memory', {VALUES_PATH: VALUES.replace('512Mi', '1Gi')})
+        fake = Waiting(monkeypatch, origin, lambda: release_pr(origin, github))
+        with pytest.raises(ReleaseError, match='without a human approval'):
+            release.make_release(settings, now=NOW, wait=True)
+        assert fake.waited == 0 and fake.prompts == []
+
+    def test_refuses_unreviewed_changes_that_land_meanwhile(self, origin, settings, github,
+                                                            released, monkeypatch):
+        def arrive():
+            release_pr(origin, github)
+            commit(origin, 'Raise memory', {VALUES_PATH: new_image().replace('512Mi', '1Gi')})
+        fake = Waiting(monkeypatch, origin, arrive)
+        with pytest.raises(ReleaseError, match='without a human approval'):
+            release.make_release(settings, now=NOW, wait=True)
+        assert len(fake.prompts) == 1
+        assert fake.notes[0].startswith('Stopped, nothing tagged')
+        assert 'v1.20261203.0' not in remote_tags(origin)
+
+    def test_no_is_no(self, origin, settings, github, released, monkeypatch):
+        fake = Waiting(monkeypatch, origin, lambda: release_pr(origin, github))
+
+        def refuse(prompt):
+            raise SystemExit('User cancelled task')
+        monkeypatch.setattr(release, 'confirm', refuse)
+        with pytest.raises(SystemExit):
+            release.make_release(settings, now=NOW, wait=True)
+        assert fake.waited == 0
+        assert 'v1.20261203.0' not in remote_tags(origin)
+
+
+class TestUnexpected:
+    def plans(self, tmp_path, settings, after):
+        repo = str(tmp_path / 'clone')
+        release.clone_with_tags(settings, repo)
+        keys = release.image_keys_setting({})
+        approved = release._plan(repo, settings, False, None, 1, NOW, None, keys, allow_nothing=True)
+        after()
+        release._run(['git', 'fetch', '--quiet', '--tags', 'origin'], cwd=repo)
+        plan = release._plan(repo, settings, False, None, 1, NOW, None, keys)
+        return release.unexpected(repo, settings, approved, plan, keys)
+
+    def test_own_image_only(self, tmp_path, origin, settings, github, released):
+        assert self.plans(tmp_path, settings, lambda: release_pr(origin, github)) == []
+
+    def test_rewritten_branch(self, tmp_path, origin, settings, github, released):
+        commit(origin, 'seen')
+
+        def after():
+            _git(origin, 'reset', '--quiet', '--hard', released)
+            _git(origin, 'commit', '--quiet', '--allow-empty', '-m', 'replacement')
+            _git(origin, 'push', '--quiet', '--force', 'origin', 'HEAD:main')
+        assert self.plans(tmp_path, settings, after) == ['main was rewritten in the meantime']

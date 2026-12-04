@@ -385,8 +385,24 @@ releases the previous image. It checks the newest commit on the service's
 default branch (the GitHub repo of the directory's `origin` remote) against
 the image tag in `apps/<service>/values.yaml` on the config repo's branch. It
 is there once that tag starts with the commit or a newer one, as in
-`<commit>` or `<commit>@sha256:<digest>`. Until then it shows what it's
-waiting for:
+`<commit>` or `<commit>@sha256:<digest>`.
+
+If it isn't there yet, rdeploy asks first and waits afterwards. It lists
+what's on the config repo's branch now, plus the commit it's waiting for, and
+asks once:
+
+```
+New on main since then:
+  apps/other-service
+    #39 Raise memory (approved by reviewer)
+Next tag: v1.20261204.0, once the commit below arrives
+
+Also in this release, once it arrives: example-service 1a2b3c4d5e6f (newest on main). Waiting for CI on 1a2b3c4d5e6f: Build
+
+Release this and example-service 1a2b3c4d5e6f once it arrives? rdeploy waits, then pushes the next tag without asking again, unless something else lands on main meantime. (y/n)
+```
+
+Then it waits:
 
 ```
 example-service 1a2b3c4d5e6f (newest on main) isn't in my-org/gitops-production yet. Waiting for it; nothing is tagged until it arrives, so Ctrl-C is safe.
@@ -395,15 +411,24 @@ example-service 1a2b3c4d5e6f (newest on main) isn't in my-org/gitops-production 
 example-service 1a2b3c4d5e6f is in my-org/gitops-production.
 ```
 
-then lists the release as usual and asks before tagging. It stops without
-tagging when a CI run that the push started fails, when the release pull
-request (branch `release/<service>`) has a failed check and so needs a
-review, when nothing is running and no release pull request turns up within
-three minutes, or after `--wait-timeout` minutes (default 60). Nothing is
-tagged until the end, so stopping it, or the laptop going to sleep, loses
-nothing: run it again. On macOS it keeps the machine awake while it waits,
-and it rings the terminal bell and shows a notification when the release is
-ready to confirm, pushed, or stopped.
+and lists the release again. If the only new commits are image-only changes
+to `apps/<service>/` (its release pull request), it pushes the tag without
+asking again. If anything else landed in the meantime (another service's
+release, a settings change, a release someone else pushed), it lists what
+you didn't approve and asks again. Changes without a human approval still
+stop it, before waiting and after. `--yes` never asks.
+
+It stops without tagging when a CI run that the push started fails, when
+the release pull request (branch `release/<service>`) has a failed check and
+so needs a review, when nothing is running and no release pull request
+turns up within three minutes, or after `--wait-timeout` minutes (default
+60). Nothing is tagged until the end, so stopping it, or the laptop going to
+sleep, loses nothing: run it again. On macOS it keeps the machine awake
+while it waits, and it rings the terminal bell and shows a notification when
+the release is pushed, needs you to confirm again, or stopped.
+
+When your newest commit is already in the config repo, it lists the release
+and asks before tagging, as without waiting.
 
 `--no-wait` releases what's in the config repo now, and `--dry-run` only says
 whether your newest commit is there yet. If the repo isn't on GitHub or the
