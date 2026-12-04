@@ -411,6 +411,17 @@ image tag doesn't start with a commit, it doesn't wait and says why. Set
 `release_source_repo` (`owner/name`) and `release_source_branch` in the
 config when you run rdeploy from somewhere else. `--rollback` never waits.
 
+It waits only for the service you run it from. Release pull requests still
+open for other services (branches `release/<service>`) aren't in the tag, so
+it lists them after the release, with where each one stands:
+
+```
+Not in this release, still on their way (they go out with the next one):
+  other-service  release PR #31, checks running: https://github.com/my-org/gitops-production/pull/31
+```
+
+Wait for them and run it again, or let them go out with the next release.
+
 After a merge, tag rules may require a status that is set on the config
 repo's commit a little later (one that marks commits as being on the branch,
 say). If GitHub refuses the tag for a missing status check, `rdeploy release`

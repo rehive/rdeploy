@@ -816,3 +816,17 @@ class TestShortImage:
         commit(origin, 'Release', {VALUES_PATH: VALUES.replace('  tag: 1111111@sha256:aaaa\n', '')})
         release.make_release(settings, dry_run=True, now=NOW)
         assert '(image only, no pull request)' in capsys.readouterr().out
+
+
+def test_lists_releases_still_on_their_way(origin, settings, capsys, monkeypatch):
+    from rdeploy import release_wait
+    commit(origin, 'first')
+    monkeypatch.setattr(release_wait, 'in_flight_lines', lambda s: [
+        'Not in this release, still on their way (they go out with the next one):',
+        '  wallet  release PR #31, checks running: https://example.com/31'])
+    release.make_release(settings, dry_run=True, now=NOW, check_in_flight=True)
+    out = capsys.readouterr().out
+    assert '  wallet  release PR #31, checks running' in out
+    assert out.index('Next tag:') < out.index('Not in this release') < out.index('Dry run')
+    release.make_release(settings, dry_run=True, now=NOW)
+    assert 'Not in this release' not in capsys.readouterr().out

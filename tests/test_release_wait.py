@@ -261,3 +261,54 @@ class TestPushRetry:
         clock = Clock()
         with pytest.raises(ReleaseError, match='on-main'):
             release.push_tag('/repo', 'v1.20261204.0', sleep=clock.sleep, clock=clock, out=lambda line: None)
+
+
+def release_pr(number, ref, repo='my-org/gitops-production'):
+    return {'number': number, 'html_url': 'https://github.com/my-org/gitops-production/pull/{0}'.format(number),
+            'head': {'ref': ref, 'sha': 'f{0}'.format(number) * 5, 'repo': {'full_name': repo}}}
+
+
+class TestInFlight:
+    def api(self, pulls, checks):
+        def answer(path):
+            if path.startswith('repos/my-org/gitops-production/pulls'):
+                return pulls
+            for number, runs in checks.items():
+                if '/commits/{0}/check-runs'.format('f{0}'.format(number) * 5) in path:
+                    return {'check_runs': [{'name': name, 'status': status, 'conclusion': conclusion}
+                                           for name, status, conclusion in runs]}
+            raise AssertionError('unexpected path ' + path)
+        return answer
+
+    def test_lists_open_release_prs(self):
+        api = self.api(
+            [release_pr(31, 'release/wallet'), release_pr(32, 'release/dashboard'),
+             release_pr(33, 'release/api'), release_pr(40, 'fix-readme'),
+             release_pr(41, 'release/fork', repo='someone/gitops-production')],
+            {31: [('Release check', 'in_progress', None)],
+             32: [('Release check', 'completed', 'failure')],
+             33: [('Release check', 'completed', 'success')]})
+        assert release_wait.in_flight(settings(), api) == [
+            ('api', 33, 'waiting to merge', 'https://github.com/my-org/gitops-production/pull/33'),
+            ('dashboard', 32, 'failed checks (Release check), needs a review',
+             'https://github.com/my-org/gitops-production/pull/32'),
+            ('wallet', 31, 'checks running', 'https://github.com/my-org/gitops-production/pull/31'),
+        ]
+
+    def test_lines(self):
+        api = self.api([release_pr(31, 'release/wallet'), release_pr(33, 'release/api')],
+                       {31: [('Release check', 'in_progress', None)], 33: []})
+        assert release_wait.in_flight_lines(settings(), api) == [
+            'Not in this release, still on their way (they go out with the next one):',
+            '  api     release PR #33, waiting to merge: https://github.com/my-org/gitops-production/pull/33',
+            '  wallet  release PR #31, checks running: https://github.com/my-org/gitops-production/pull/31',
+        ]
+
+    def test_nothing_open(self):
+        assert release_wait.in_flight_lines(settings(), self.api([], {})) == []
+
+    def test_github_error_is_only_a_note(self):
+        def api(path):
+            raise GithubError('gh: could not connect')
+        assert release_wait.in_flight_lines(settings(), api) == [
+            "(Couldn't check for releases still on their way: gh: could not connect)"]
