@@ -1,3 +1,14 @@
+Version 0.9.2, 2026-12-04
+===============================
+- `rdeploy release` asks first, then waits: when the service's newest commit
+  isn't in the config repo yet, it lists what's on the branch plus that
+  commit and asks once. Once the commit arrives it pushes the tag without
+  asking again, unless something else landed meanwhile (another service's
+  release, a settings change, a release someone else pushed); then it lists
+  what wasn't approved and asks again. Unapproved changes still stop it,
+  before waiting and after.
+
+----
 Version 0.9.1, 2026-12-04
 ===============================
 - `rdeploy release` lists release pull requests still open for other
