@@ -312,3 +312,70 @@ class TestInFlight:
             raise GithubError('gh: could not connect')
         assert release_wait.in_flight_lines(settings(), api) == [
             "(Couldn't check for releases still on their way: gh: could not connect)"]
+
+
+class TestPending:
+    @pytest.fixture(autouse=True)
+    def repo(self, monkeypatch):
+        monkeypatch.setattr(release_wait, 'source_repo', lambda config, cwd=None: 'my-org/example-service')
+
+    def test_already_there(self):
+        assert release_wait.pending(settings(), api=FakeGithub(HEAD[:12] + DIGEST)) is None
+
+    def test_on_its_way(self):
+        api = FakeGithub(OLD[:12] + DIGEST, runs=[('Build', 'in_progress', None)])
+        waiting = release_wait.pending(settings(), api=api)
+        assert waiting.target == HEAD
+        assert waiting.text() == ('example-service {0} (newest on main). Waiting for CI on {0}:'
+                                  ' Build'.format(HEAD[:12]))
+
+    def test_already_failed(self):
+        api = FakeGithub(OLD[:12] + DIGEST, runs=[('Build', 'completed', 'failure')])
+        with pytest.raises(ReleaseError, match='Build failure'):
+            release_wait.pending(settings(), api=api)
+
+    def test_unknown_doesnt_block(self):
+        lines = []
+        assert release_wait.pending(settings(), out=lines.append, api=FakeGithub('latest')) is None
+        assert lines[0].startswith('Not waiting for example-service')
+
+    def test_github_down_stops(self):
+        def api(path):
+            raise GithubError('gh: could not connect')
+        with pytest.raises(ReleaseError, match='--no-wait'):
+            release_wait.pending(settings(), api=api)
+
+    def test_waits_for_the_commit_it_was_given(self):
+        polls = {'n': 0}
+
+        def tag():
+            polls['n'] += 1
+            return (HEAD[:12] if polls['n'] > 2 else OLD[:12]) + DIGEST
+
+        api = FakeGithub(tag, runs=[('Build', 'in_progress', None)])
+        waiting = release_wait.pending(settings(), api=api)
+        api.heads = [NEWER]  # main moved on; the approved commit is still the one to wait for
+        clock = Clock()
+        assert release_wait.wait_for(waiting, 60, out=lambda line: None, sleep=clock.sleep,
+                                     clock=clock) is True
+        assert polls['n'] == 3
+
+    def test_unknown_while_waiting_stops(self):
+        api = FakeGithub(OLD[:12] + DIGEST, runs=[('Build', 'in_progress', None)])
+        waiting = release_wait.pending(settings(), api=api)
+        api.tag = 'latest'
+        with pytest.raises(ReleaseError, match="doesn't start with a commit"):
+            release_wait.wait_for(waiting, 60, out=lambda line: None, sleep=lambda s: None)
+
+
+class TestInFlightExclude:
+    def test_leaves_out_the_service_being_released(self):
+        def api(path):
+            if path.startswith('repos/my-org/gitops-production/pulls'):
+                return [{'number': n, 'html_url': 'u', 'head': {
+                    'ref': 'release/' + name, 'sha': 's',
+                    'repo': {'full_name': 'my-org/gitops-production'}}}
+                    for n, name in ((1, 'example-service'), (2, 'wallet'))]
+            return {'check_runs': []}
+        found = release_wait.in_flight(settings(), api, exclude='example-service')
+        assert [service for service, _, _, _ in found] == ['wallet']

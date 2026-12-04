@@ -19,8 +19,12 @@ is in the config repo, and if it isn't yet, waits for it:
   person has to review it), or when nothing is left running but the image
   still hasn't arrived
 
-Nothing is tagged until the end, so stopping it (or the laptop sleeping) loses
-nothing: run it again. `--no-wait` releases what's there now.
+When it has to wait, it asks first: it shows what is on the config repo's
+branch now plus the commit it's waiting for, and you approve that before it
+waits. Once the commit arrives it pushes the tag without asking again, unless
+something you didn't see has landed in the meantime (rdeploy/release.py,
+`unexpected`). Nothing is tagged until the end, so stopping it (or the laptop
+sleeping) loses nothing: run it again. `--no-wait` releases what's there now.
 """
 import base64
 import json
@@ -234,13 +238,13 @@ def _keep_awake():
 
 
 def wait_for_source(source, timeout_minutes=DEFAULT_TIMEOUT_MINUTES, sleep=time.sleep,
-                    clock=time.monotonic, out=print):
+                    clock=time.monotonic, out=print, target=None):
     """
-    Wait until the config repo holds the service branch's newest commit (as it
-    was when this started). True if it had to wait. Raises ReleaseError when
-    something on the way failed, or on timeout.
+    Wait until the config repo holds `target`, by default the service branch's
+    newest commit as it was when this started. True if it had to wait. Raises
+    ReleaseError when something on the way failed, or on timeout.
     """
-    target = source.head()
+    target = target or source.head()
     start = clock()
     waited = False
     shown = None
@@ -292,6 +296,62 @@ def source_for(settings, cwd=None, api=gh_api):
         raise
 
 
+def _github_failed(settings, err):
+    return ReleaseError("Couldn't check whether {service}'s newest commit is in {repo}"
+                        ' ({err}). Check `gh auth status`, or release what is there now with'
+                        ' --no-wait.'.format(service=settings.service, repo=settings.repo,
+                                             err=_clean(str(err), 200)))
+
+
+class Pending:
+    """The service's newest commit, not in the config repo yet but on its way."""
+
+    def __init__(self, source, target, line):
+        self.source = source
+        self.target = target
+        self.line = line
+
+    def text(self):
+        return '{service} {sha} (newest on {branch}). {line}'.format(
+            service=self.source.settings.service, sha=self.target[:12],
+            branch=self.source.branch, line=self.line)
+
+
+def pending(settings, out=print, **kwargs):
+    """
+    The service's newest commit as a Pending when it isn't in the config repo
+    yet, else None (it's there, or there's nothing to wait for). Raises
+    ReleaseError when something on its way already failed.
+    """
+    try:
+        source = source_for(settings, **{k: v for k, v in kwargs.items() if k in ('cwd', 'api')})
+        target = source.head()
+        state = look(source, target)
+    except Unknown as why:
+        out("Not waiting for {0}: {1}.".format(settings.service, why))
+        return None
+    except GithubError as err:
+        raise _github_failed(settings, err)
+    if state.ready:
+        return None
+    if state.problem:
+        raise ReleaseError('Not tagging: {0}. Nothing was tagged; fix it and run'
+                           ' `rdeploy release` again, or release what is there now with'
+                           ' --no-wait.'.format(state.problem))
+    return Pending(source, target, state.line)
+
+
+def wait_for(waiting, timeout_minutes, out=print, **kwargs):
+    """Wait for a Pending to reach the config repo; ReleaseError if it can't."""
+    try:
+        return wait_for_source(waiting.source, timeout_minutes, out=out, target=waiting.target,
+                               **{k: v for k, v in kwargs.items() if k in ('sleep', 'clock')})
+    except Unknown as why:
+        raise ReleaseError('Not tagging: {0}.'.format(why))
+    except GithubError as err:
+        raise _github_failed(settings=waiting.source.settings, err=err)
+
+
 def check_source(settings, timeout_minutes, wait=True, out=print, **kwargs):
     """
     Before planning a release: wait for the service's newest commit (or, with
@@ -314,10 +374,7 @@ def check_source(settings, timeout_minutes, wait=True, out=print, **kwargs):
         out("Not waiting for {0}: {1}.".format(settings.service, why))
         return False
     except GithubError as err:
-        raise ReleaseError("Couldn't check whether {service}'s newest commit is in {repo}"
-                           ' ({err}). Check `gh auth status`, or release what is there now with'
-                           ' --no-wait.'.format(service=settings.service, repo=settings.repo,
-                                                err=_clean(str(err), 200)))
+        raise _github_failed(settings, err)
 
 
 # Other services on their way
@@ -325,7 +382,7 @@ def check_source(settings, timeout_minutes, wait=True, out=print, **kwargs):
 RELEASE_PR_PREFIX = 'release/'
 
 
-def in_flight(settings, api=gh_api, prefix=RELEASE_PR_PREFIX):
+def in_flight(settings, api=gh_api, prefix=RELEASE_PR_PREFIX, exclude=None):
     """
     Open release pull requests in the config repo (branches `release/<service>`
     in the repo itself): [(service, number, state, url)]. They aren't in a tag
@@ -348,14 +405,19 @@ def in_flight(settings, api=gh_api, prefix=RELEASE_PR_PREFIX):
             state = 'checks running'
         else:
             state = 'waiting to merge'
+        if ref[len(prefix):] == exclude:
+            continue
         found.append((_clean(ref[len(prefix):], 60), pr.get('number'), state, pr.get('html_url')))
     return sorted(found)
 
 
-def in_flight_lines(settings, api=gh_api):
-    """What to print about release pull requests still open: [] when there are none."""
+def in_flight_lines(settings, api=gh_api, exclude=None):
+    """
+    What to print about release pull requests still open: [] when there are
+    none. `exclude`: a service whose release this one waits for.
+    """
     try:
-        found = in_flight(settings, api)
+        found = in_flight(settings, api, exclude=exclude)
     except GithubError as err:
         return ["(Couldn't check for releases still on their way: {0})".format(_clean(str(err), 200))]
     if not found:

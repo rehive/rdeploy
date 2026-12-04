@@ -20,10 +20,12 @@ merged, say). `--allow-unreviewed "<reason>"` overrides that, and the reason
 goes in the tag message with the list. When GitHub can't be reached it
 refuses too, with the same override.
 
-Before any of that it waits until the newest commit on the service's own main
-branch (the repo it runs in) has reached the config repo, so "merge, then
-`rdeploy release`" releases that merge (rdeploy/release_wait.py; `--no-wait`
-skips it). Release pull requests still open for other services are listed
+It also makes sure the newest commit on the service's own main branch (the
+repo it runs in) has reached the config repo, so "merge, then `rdeploy
+release`" releases that merge (rdeploy/release_wait.py; `--no-wait` skips
+it). If it hasn't yet, you approve the list plus that commit first; rdeploy
+waits, then pushes without asking again unless something else landed on the
+branch meanwhile (`unexpected`), in which case it asks again. Release pull requests still open for other services are listed
 as not in this release. If GitHub refuses the tag because a status the tag rules require
 isn't on the commit yet, it retries the push for a few minutes.
 
@@ -671,7 +673,7 @@ def _changed_paths(repo, sha):
 
 
 def plan_release(repo, settings, rollback=False, to=None, major=DEFAULT_MAJOR, now=None,
-                 layout=None):
+                 layout=None, allow_nothing=False):
     """
     What to tag: a dict with tag, commit, current (tag), the commits it adds
     or undoes, and the paths each changes.
@@ -700,10 +702,11 @@ def plan_release(repo, settings, rollback=False, to=None, major=DEFAULT_MAJOR, n
             raise ReleaseError('--to only goes with --rollback.')
         back_to = None
         commit = head
-        if commit == current_commit:
+        if commit == current_commit and not allow_nothing:
             raise ReleaseError('Nothing new: {branch} is the release {tag}.'.format(
                 branch=settings.branch, tag=current))
-        commits = _commits(repo, (current_commit + '..' + commit) if current_commit else commit)
+        commits = (_commits(repo, (current_commit + '..' + commit) if current_commit else commit)
+                   if commit != current_commit else [])
     # Flux reads any tag; only commits on the branch are ever released.
     if commit != head and not is_ancestor(commit, head):
         raise ReleaseError("{commit} ({tag}) isn't on {branch}: only commits on the branch are"
@@ -762,7 +765,10 @@ def describe(settings, plan, rollback):
     compare = compare_url(settings, plan, rollback)
     if compare:
         lines.append('Compare: ' + compare)
-    lines.append('Next tag: {tag} on {commit}'.format(tag=plan['tag'], commit=plan['commit'][:12]))
+    if plan.get('waiting'):
+        lines.append('Next tag: {tag}, once the commit below arrives'.format(tag=plan['tag']))
+    else:
+        lines.append('Next tag: {tag} on {commit}'.format(tag=plan['tag'], commit=plan['commit'][:12]))
     if plan.get('higher'):
         lines.append('Warning: {tags} sort above {tag}. If the GitRepository\'s semver range includes'
                      ' them, Flux follows them instead of this release (or stays stuck on one whose'
@@ -827,6 +833,46 @@ def push_tag(repo, tag, sleep=time.sleep, clock=time.monotonic, out=print):
         sleep(PUSH_RETRY_EVERY)
 
 
+def _plan(repo, settings, rollback, to, major, now, layout, image_keys, allow_nothing=False):
+    plan = plan_release(repo, settings, rollback, to, major, now, layout, allow_nothing)
+    try:
+        plan['changes'] = check_changes(repo, settings, plan['commits'], image_keys)
+    except GithubError as err:
+        plan['github_error'] = _clean(str(err), limit=200)
+    return plan
+
+
+def unexpected(repo, settings, approved, plan, image_keys):
+    """
+    What `plan` has that the person didn't see when they approved `approved`,
+    other than the release they were waiting for: an image-only commit that
+    changes nothing outside this service's directory. [] if nothing.
+    """
+    if plan['current'] != approved['current']:
+        return ['{0} was released in the meantime'.format(plan['current'])]
+    seen = {sha for sha, _ in approved['commits']}
+    shas = [sha for sha, _ in plan['commits']]
+    if not seen <= set(shas):
+        return ['{0} was rewritten in the meantime'.format(settings.branch)]
+    new = [sha for sha in shas if sha not in seen]
+    _prefetch_blobs(repo, new)
+    own = settings.app_dir + '/'
+    changes = {change.sha: change for change in plan['changes'] or []}
+    found = []
+    for sha in new:
+        kind, _ = diff_kind(repo, sha, image_keys)
+        paths = plan['paths'].get(sha) or []
+        if kind == IMAGE_ONLY and paths and all(path.startswith(own) for path in paths):
+            continue
+        change = changes.get(sha)
+        text = change.text() if change else sha[:12]
+        found.append('{0} ({1})'.format(text, 'changes more than {0} images'.format(settings.service)
+                                        if kind == IMAGE_ONLY else 'not image only'))
+    if plan.get('github_error'):
+        found.append("couldn't check approvals on GitHub ({0})".format(plan['github_error']))
+    return found
+
+
 def make_release(settings, rollback=False, to=None, yes=False, dry_run=False,
                  major=DEFAULT_MAJOR, now=None, allow_unreviewed=None, image_keys=None,
                  layout=None, wait=False, wait_timeout=None, check_in_flight=False):
@@ -834,12 +880,15 @@ def make_release(settings, rollback=False, to=None, yes=False, dry_run=False,
         raise ReleaseError('--allow-unreviewed needs a reason, e.g. --allow-unreviewed'
                            ' "incident 123: hotfix reviewed after merge".')
     image_keys = image_keys or image_keys_setting({})
-    waited = False
+    release_wait = None
+    waiting = None
     if wait and not rollback:
         from rdeploy import release_wait
         try:
-            waited = release_wait.check_source(
-                settings, wait_timeout or release_wait.DEFAULT_TIMEOUT_MINUTES, wait=not dry_run)
+            if dry_run:
+                release_wait.check_source(settings, 0, wait=False)
+            else:
+                waiting = release_wait.pending(settings)
         except ReleaseError as err:
             release_wait.notify('Stopped, nothing tagged: ' + str(err))
             raise
@@ -848,15 +897,16 @@ def make_release(settings, rollback=False, to=None, yes=False, dry_run=False,
         repo = os.path.join(workdir, 'repo')
         print('Cloning {repo} ({branch})...'.format(repo=settings.repo, branch=settings.branch))
         clone_with_tags(settings, repo)
-        plan = plan_release(repo, settings, rollback, to, major, now, layout)
-        try:
-            plan['changes'] = check_changes(repo, settings, plan['commits'], image_keys)
-        except GithubError as err:
-            plan['github_error'] = _clean(str(err), limit=200)
+        plan = _plan(repo, settings, rollback, to, major, now, layout, image_keys,
+                     allow_nothing=waiting is not None)
+        plan['waiting'] = waiting is not None
         print('\n' + describe(settings, plan, rollback) + '\n')
+        if waiting:
+            print('Also in this release, once it arrives: {0}\n'.format(waiting.text()))
         if check_in_flight and not rollback:
             from rdeploy import release_wait
-            flight = release_wait.in_flight_lines(settings)
+            flight = (release_wait.in_flight_lines(settings, exclude=settings.service) if waiting
+                      else release_wait.in_flight_lines(settings))
             if flight:
                 print('\n'.join(flight) + '\n')
         # A rollback goes back to a commit that was released before.
@@ -866,20 +916,11 @@ def make_release(settings, rollback=False, to=None, yes=False, dry_run=False,
                 print('A release would stop here: {0}.'.format(problem))
             print('Dry run: nothing tagged.')
             return plan
-        if problem:
-            if not allow_unreviewed:
-                hint = ('Check `gh auth status`' if plan.get('github_error')
-                        else 'Review on GitHub')
-                raise ReleaseError(
-                    'Not tagging: {problem}. {hint}, or release anyway with'
-                    ' --allow-unreviewed "<reason>"; the reason goes in the tag message.'
-                    .format(problem=problem, hint=hint))
-            print('Releasing anyway (--allow-unreviewed): {0}\n'.format(_clean(allow_unreviewed, 500)))
-        if waited:
-            from rdeploy import release_wait
-            release_wait.notify('Ready to release {tag}{ask}'.format(
-                tag=plan['tag'], ask='' if yes else ': confirm in the terminal'))
-        if not yes:
+        _check_reviewed(problem, plan, allow_unreviewed)
+        if waiting:
+            plan = _wait_then_plan(repo, settings, plan, waiting, yes, wait_timeout, major, now, layout,
+                                   image_keys, allow_unreviewed)
+        elif not yes:
             confirm('Push {tag}? Flux deploys it within a minute. (y/n)\n'.format(tag=plan['tag']))
         message = tag_message(settings, plan, rollback, allow_unreviewed)
         # whitespace, not the default strip: strip drops lines starting with #, the PR numbers.
@@ -888,11 +929,54 @@ def make_release(settings, rollback=False, to=None, yes=False, dry_run=False,
         push_tag(repo, plan['tag'])
         print('Pushed {tag}. Watch it: flux get helmreleases -n {ns}'.format(
             tag=plan['tag'], ns=settings.namespace or '<namespace>'))
-        if waited:
+        if waiting:
             release_wait.notify('Pushed {tag}'.format(tag=plan['tag']))
         return plan
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _check_reviewed(problem, plan, allow_unreviewed):
+    if not problem:
+        return
+    if not allow_unreviewed:
+        hint = 'Check `gh auth status`' if plan.get('github_error') else 'Review on GitHub'
+        raise ReleaseError(
+            'Not tagging: {problem}. {hint}, or release anyway with'
+            ' --allow-unreviewed "<reason>"; the reason goes in the tag message.'
+            .format(problem=problem, hint=hint))
+    print('Releasing anyway (--allow-unreviewed): {0}\n'.format(_clean(allow_unreviewed, 500)))
+
+
+def _wait_then_plan(repo, settings, approved, waiting, yes, wait_timeout, major, now, layout,
+                    image_keys, allow_unreviewed):
+    """
+    Ask once, up front; wait for the service's commit; plan again. Push without
+    asking again only if nothing but that commit's release landed meanwhile.
+    """
+    from rdeploy import release_wait
+    if not yes:
+        confirm('Release this and {service} {sha} once it arrives? rdeploy waits, then pushes the'
+                ' next tag without asking again, unless something else lands on {branch}'
+                ' meanwhile. (y/n)\n'.format(service=settings.service, sha=waiting.target[:12],
+                                             branch=settings.branch))
+    try:
+        release_wait.wait_for(waiting, wait_timeout or release_wait.DEFAULT_TIMEOUT_MINUTES)
+        _run(['git', 'fetch', '--quiet', '--tags', 'origin'], cwd=repo)
+        plan = _plan(repo, settings, False, None, major, now, layout, image_keys)
+        others = unexpected(repo, settings, approved, plan, image_keys)
+        print('\n' + describe(settings, plan, False) + '\n')
+        _check_reviewed(unreviewed(settings, plan), plan, allow_unreviewed)
+    except ReleaseError as err:
+        release_wait.notify('Stopped, nothing tagged: ' + str(err))
+        raise
+    if others:
+        print('Not in what you approved:\n' + '\n'.join('  ' + line for line in others) + '\n')
+        release_wait.notify('Something else landed: confirm {0} in the terminal'.format(plan['tag']))
+        if not yes:
+            confirm('Push {tag} with these? Flux deploys it within a minute. (y/n)\n'.format(
+                tag=plan['tag']))
+    return plan
 
 
 @task(default=True, help={
