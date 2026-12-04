@@ -1,3 +1,11 @@
+Version 0.9.1, 2026-12-04
+===============================
+- `rdeploy release` lists release pull requests still open for other
+  services in the config repo (branches `release/<service>`), with whether
+  their checks are running, failed or done: they aren't in the tag, and go
+  out with the next release. A note only, never a stop.
+
+----
 Version 0.9.0, 2026-12-04
 ===============================
 - `rdeploy release` waits for the newest commit on the service's default
