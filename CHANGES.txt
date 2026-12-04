@@ -1,3 +1,21 @@
+Version 0.9.0, 2026-12-04
+===============================
+- `rdeploy release` waits for the newest commit on the service's default
+  branch (the repo it runs in) to reach the config repo before it tags, so
+  "merge, then `rdeploy release`" releases that merge. It shows what it's
+  waiting for (CI, then the release pull request) and stops without tagging
+  when a CI run fails, the release pull request has a failed check, nothing
+  is on its way, or after `--wait-timeout` minutes (default 60). Nothing is
+  tagged until the end, so it's safe to stop and run again.
+- On macOS it keeps the machine awake while it waits, and notifies (bell
+  and desktop notification) when the release is ready, pushed or stopped.
+- `--no-wait` releases what's there now; `--dry-run` reports whether the
+  newest commit is in yet. New rdeploy.yaml keys `release_source_repo` and
+  `release_source_branch` for running it outside the service's repo.
+- A tag push that GitHub refuses for a missing required status check is
+  retried for up to five minutes.
+
+----
 Version 0.8.1, 2026-12-03
 ===============================
 - `rdeploy release` groups the list by the service each commit changes
