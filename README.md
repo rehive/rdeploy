@@ -335,6 +335,7 @@ rdeploy release production --dry-run    # only show it
 rdeploy release production --rollback  # tag the previous release's commit
 rdeploy release production --rollback --to v1.20261201.0
 rdeploy release production --allow-unreviewed "incident 42: hotfix, reviewed after merge"
+rdeploy release production --no-wait    # don't wait for your newest merge (see below)
 ```
 
 Release tags look like `v<major>.<YYYYMMDD>.<N>`, for example `v1.20261203.0`:
@@ -374,6 +375,46 @@ New on main since then:
 Compare: https://github.com/my-org/gitops-production/compare/v1.20261202.0...cfaff8f01986
 Next tag: v1.20261203.0 on cfaff8f01986
 ```
+
+### Merge, then release
+
+Run from a service's repo straight after merging, `rdeploy release` waits for
+that merge to reach the config repo before it tags: CI still has to build the
+image and get the release pull request merged, and tagging before then
+releases the previous image. It checks the newest commit on the service's
+default branch (the GitHub repo of the directory's `origin` remote) against
+the image tag in `apps/<service>/values.yaml` on the config repo's branch. It
+is there once that tag starts with the commit or a newer one, as in
+`<commit>` or `<commit>@sha256:<digest>`. Until then it shows what it's
+waiting for:
+
+```
+example-service 1a2b3c4d5e6f (newest on main) isn't in my-org/gitops-production yet. Waiting for it; nothing is tagged until it arrives, so Ctrl-C is safe.
+  Waiting for CI on 1a2b3c4d5e6f: Build
+  Waiting for release PR #21 to merge: https://github.com/my-org/gitops-production/pull/21
+example-service 1a2b3c4d5e6f is in my-org/gitops-production.
+```
+
+then lists the release as usual and asks before tagging. It stops without
+tagging when a CI run that the push started fails, when the release pull
+request (branch `release/<service>`) has a failed check and so needs a
+review, when nothing is running and no release pull request turns up within
+three minutes, or after `--wait-timeout` minutes (default 60). Nothing is
+tagged until the end, so stopping it, or the laptop going to sleep, loses
+nothing: run it again. On macOS it keeps the machine awake while it waits,
+and it rings the terminal bell and shows a notification when the release is
+ready to confirm, pushed, or stopped.
+
+`--no-wait` releases what's in the config repo now, and `--dry-run` only says
+whether your newest commit is there yet. If the repo isn't on GitHub or the
+image tag doesn't start with a commit, it doesn't wait and says why. Set
+`release_source_repo` (`owner/name`) and `release_source_branch` in the
+config when you run rdeploy from somewhere else. `--rollback` never waits.
+
+After a merge, tag rules may require a status that is set on the config
+repo's commit a little later (one that marks commits as being on the branch,
+say). If GitHub refuses the tag for a missing status check, `rdeploy release`
+retries the push for up to five minutes.
 
 ### Grouped by service
 

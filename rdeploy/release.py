@@ -20,6 +20,12 @@ merged, say). `--allow-unreviewed "<reason>"` overrides that, and the reason
 goes in the tag message with the list. When GitHub can't be reached it
 refuses too, with the same override.
 
+Before any of that it waits until the newest commit on the service's own main
+branch (the repo it runs in) has reached the config repo, so "merge, then
+`rdeploy release`" releases that merge (rdeploy/release_wait.py; `--no-wait`
+skips it). If GitHub refuses the tag because a status the tag rules require
+isn't on the commit yet, it retries the push for a few minutes.
+
 `--rollback` tags the previous release's commit instead (or `--to <tag>`'s):
 Flux deploys the highest tag, so a new tag on an older commit rolls back
 without moving or deleting any tag. Tags are signed (`git tag -s`) with your
@@ -33,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from datetime import datetime, timezone
 
@@ -69,6 +76,10 @@ UNDEPLOYED = 'Not deployed'
 # Commits per GraphQL query; each brings up to 10 pull requests and their reviews.
 QUERY_CHUNK = 50
 TITLE_MAX = 72
+# A push GitHub refuses because a required status isn't on the commit yet (one
+# that marks commits after they merge, say) is retried this long.
+PUSH_RETRY_SECONDS = 300
+PUSH_RETRY_EVERY = 15
 
 # How a commit's diff reads (only worked out for commits without an approval).
 IMAGE_ONLY = 'image only'
@@ -787,13 +798,50 @@ def tag_message(settings, plan, rollback, reason=None):
     return '\n'.join(lines) + '\n'
 
 
+def _status_pending(output):
+    """True if a refused push says a required status check is missing or pending."""
+    text = output.lower()
+    return 'rule violation' in text and 'status check' in text
+
+
+def push_tag(repo, tag, sleep=time.sleep, clock=time.monotonic, out=print):
+    """
+    Push a tag. GitHub may refuse it for a few moments after a merge when tag
+    rules require a status that is set once the commit is on the branch: retry.
+    """
+    start = clock()
+    told = False
+    while True:
+        result = subprocess.run(['git', 'push', '--quiet', 'origin', 'refs/tags/' + tag], cwd=repo,
+                                text=True, capture_output=True)
+        if result.returncode == 0:
+            return
+        output = (result.stderr or '') + (result.stdout or '')
+        if not _status_pending(output) or clock() - start > PUSH_RETRY_SECONDS:
+            raise ReleaseError('git push of {tag} failed:\n{output}'.format(tag=tag, output=output.strip()))
+        if not told:
+            out('GitHub refused {tag}: a status its tag rules require isn\'t on the commit yet.'
+                ' Retrying for up to {m} minutes...'.format(tag=tag, m=PUSH_RETRY_SECONDS // 60))
+            told = True
+        sleep(PUSH_RETRY_EVERY)
+
+
 def make_release(settings, rollback=False, to=None, yes=False, dry_run=False,
                  major=DEFAULT_MAJOR, now=None, allow_unreviewed=None, image_keys=None,
-                 layout=None):
+                 layout=None, wait=False, wait_timeout=None):
     if allow_unreviewed is not None and not allow_unreviewed.strip():
         raise ReleaseError('--allow-unreviewed needs a reason, e.g. --allow-unreviewed'
                            ' "incident 123: hotfix reviewed after merge".')
     image_keys = image_keys or image_keys_setting({})
+    waited = False
+    if wait and not rollback:
+        from rdeploy import release_wait
+        try:
+            waited = release_wait.check_source(
+                settings, wait_timeout or release_wait.DEFAULT_TIMEOUT_MINUTES, wait=not dry_run)
+        except ReleaseError as err:
+            release_wait.notify('Stopped, nothing tagged: ' + str(err))
+            raise
     workdir = tempfile.mkdtemp(prefix='rdeploy-release-')
     try:
         repo = os.path.join(workdir, 'repo')
@@ -821,15 +869,21 @@ def make_release(settings, rollback=False, to=None, yes=False, dry_run=False,
                     ' --allow-unreviewed "<reason>"; the reason goes in the tag message.'
                     .format(problem=problem, hint=hint))
             print('Releasing anyway (--allow-unreviewed): {0}\n'.format(_clean(allow_unreviewed, 500)))
+        if waited:
+            from rdeploy import release_wait
+            release_wait.notify('Ready to release {tag}{ask}'.format(
+                tag=plan['tag'], ask='' if yes else ': confirm in the terminal'))
         if not yes:
             confirm('Push {tag}? Flux deploys it within a minute. (y/n)\n'.format(tag=plan['tag']))
         message = tag_message(settings, plan, rollback, allow_unreviewed)
         # whitespace, not the default strip: strip drops lines starting with #, the PR numbers.
         _run(['git', 'tag', *_sign_args(), '--cleanup=whitespace', '--message', message,
               plan['tag'], plan['commit']], cwd=repo)
-        _run(['git', 'push', '--quiet', 'origin', 'refs/tags/' + plan['tag']], cwd=repo)
+        push_tag(repo, plan['tag'])
         print('Pushed {tag}. Watch it: flux get helmreleases -n {ns}'.format(
             tag=plan['tag'], ns=settings.namespace or '<namespace>'))
+        if waited:
+            release_wait.notify('Pushed {tag}'.format(tag=plan['tag']))
         return plan
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -843,8 +897,12 @@ def make_release(settings, rollback=False, to=None, yes=False, dry_run=False,
     'dry-run': 'Only show what would be tagged',
     'allow-unreviewed': ('Tag even though a change has no human approval, or GitHub'
                          " can't be reached. The reason goes in the tag message"),
+    'no-wait': ("Don't wait for this service's newest commit to reach the config repo;"
+                ' release what is there now'),
+    'wait-timeout': 'Minutes to wait for it (default 60)',
 })
-def release(ctx, config, rollback=False, to=None, yes=False, dry_run=False, allow_unreviewed=None):
+def release(ctx, config, rollback=False, to=None, yes=False, dry_run=False, allow_unreviewed=None,
+            no_wait=False, wait_timeout=None):
     """
     Push the next release tag to a config repo Flux follows by tag.
     """
@@ -857,6 +915,7 @@ def release(ctx, config, rollback=False, to=None, yes=False, dry_run=False, allo
         image_keys = image_keys_setting(settings.config_dict)
         layout = layout_setting(settings.config_dict)
         make_release(settings, rollback=rollback, to=to, yes=yes, dry_run=dry_run, major=major,
-                     allow_unreviewed=allow_unreviewed, image_keys=image_keys, layout=layout)
+                     allow_unreviewed=allow_unreviewed, image_keys=image_keys, layout=layout,
+                     wait=not no_wait, wait_timeout=int(wait_timeout) if wait_timeout else None)
     except (ReleaseError, GitopsError) as err:
         sys.exit(str(err))
