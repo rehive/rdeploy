@@ -23,7 +23,8 @@ refuses too, with the same override.
 Before any of that it waits until the newest commit on the service's own main
 branch (the repo it runs in) has reached the config repo, so "merge, then
 `rdeploy release`" releases that merge (rdeploy/release_wait.py; `--no-wait`
-skips it). If GitHub refuses the tag because a status the tag rules require
+skips it). Release pull requests still open for other services are listed
+as not in this release. If GitHub refuses the tag because a status the tag rules require
 isn't on the commit yet, it retries the push for a few minutes.
 
 `--rollback` tags the previous release's commit instead (or `--to <tag>`'s):
@@ -828,7 +829,7 @@ def push_tag(repo, tag, sleep=time.sleep, clock=time.monotonic, out=print):
 
 def make_release(settings, rollback=False, to=None, yes=False, dry_run=False,
                  major=DEFAULT_MAJOR, now=None, allow_unreviewed=None, image_keys=None,
-                 layout=None, wait=False, wait_timeout=None):
+                 layout=None, wait=False, wait_timeout=None, check_in_flight=False):
     if allow_unreviewed is not None and not allow_unreviewed.strip():
         raise ReleaseError('--allow-unreviewed needs a reason, e.g. --allow-unreviewed'
                            ' "incident 123: hotfix reviewed after merge".')
@@ -853,6 +854,11 @@ def make_release(settings, rollback=False, to=None, yes=False, dry_run=False,
         except GithubError as err:
             plan['github_error'] = _clean(str(err), limit=200)
         print('\n' + describe(settings, plan, rollback) + '\n')
+        if check_in_flight and not rollback:
+            from rdeploy import release_wait
+            flight = release_wait.in_flight_lines(settings)
+            if flight:
+                print('\n'.join(flight) + '\n')
         # A rollback goes back to a commit that was released before.
         problem = None if rollback else unreviewed(settings, plan)
         if dry_run:
@@ -916,6 +922,7 @@ def release(ctx, config, rollback=False, to=None, yes=False, dry_run=False, allo
         layout = layout_setting(settings.config_dict)
         make_release(settings, rollback=rollback, to=to, yes=yes, dry_run=dry_run, major=major,
                      allow_unreviewed=allow_unreviewed, image_keys=image_keys, layout=layout,
-                     wait=not no_wait, wait_timeout=int(wait_timeout) if wait_timeout else None)
+                     wait=not no_wait, wait_timeout=int(wait_timeout) if wait_timeout else None,
+                     check_in_flight=True)
     except (ReleaseError, GitopsError) as err:
         sys.exit(str(err))

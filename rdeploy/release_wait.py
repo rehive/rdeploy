@@ -318,3 +318,51 @@ def check_source(settings, timeout_minutes, wait=True, out=print, **kwargs):
                            ' ({err}). Check `gh auth status`, or release what is there now with'
                            ' --no-wait.'.format(service=settings.service, repo=settings.repo,
                                                 err=_clean(str(err), 200)))
+
+
+# Other services on their way
+#############################
+RELEASE_PR_PREFIX = 'release/'
+
+
+def in_flight(settings, api=gh_api, prefix=RELEASE_PR_PREFIX):
+    """
+    Open release pull requests in the config repo (branches `release/<service>`
+    in the repo itself): [(service, number, state, url)]. They aren't in a tag
+    made now; each goes out with the first release after it merges.
+    """
+    pulls = api('repos/{0}/pulls?state=open&per_page=100'.format(settings.repo))
+    found = []
+    for pr in pulls or []:
+        head = pr.get('head') or {}
+        ref = head.get('ref') or ''
+        if not ref.startswith(prefix) or (head.get('repo') or {}).get('full_name') != settings.repo:
+            continue
+        checks = api('repos/{0}/commits/{1}/check-runs?per_page=100'.format(
+            settings.repo, head.get('sha'))).get('check_runs') or []
+        failed = sorted({_clean(run.get('name'), 60) for run in checks
+                         if run.get('status') == 'completed' and run.get('conclusion') in FAILED})
+        if failed:
+            state = 'failed checks ({0}), needs a review'.format(', '.join(failed))
+        elif any(run.get('status') != 'completed' for run in checks):
+            state = 'checks running'
+        else:
+            state = 'waiting to merge'
+        found.append((_clean(ref[len(prefix):], 60), pr.get('number'), state, pr.get('html_url')))
+    return sorted(found)
+
+
+def in_flight_lines(settings, api=gh_api):
+    """What to print about release pull requests still open: [] when there are none."""
+    try:
+        found = in_flight(settings, api)
+    except GithubError as err:
+        return ["(Couldn't check for releases still on their way: {0})".format(_clean(str(err), 200))]
+    if not found:
+        return []
+    width = max(len(service) for service, _, _, _ in found)
+    lines = ['Not in this release, still on their way (they go out with the next one):']
+    lines += ['  {service}  release PR #{n}, {state}: {url}'.format(
+        service=service.ljust(width), n=number, state=state, url=url)
+        for service, number, state, url in found]
+    return lines
