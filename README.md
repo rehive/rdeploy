@@ -225,7 +225,7 @@ versions but not list them.
 `rdeploy manage` and `rdeploy shell` read the web Deployment's
 `rehive.com/entrypoint` annotation, which the chart sets with Secret Manager
 on. The management pod then gets the Deployment's service account, node
-selector, tolerations and secret volumes, and its command runs through that
+selector, tolerations, affinity, security contexts and secret volumes, and its command runs through that
 loader (for example `/opt/rehive/bin/with-secrets python manage.py migrate`),
 so it has the same secrets as the service. A plain `kubectl exec` skips the
 loader: prefix the command with it yourself.

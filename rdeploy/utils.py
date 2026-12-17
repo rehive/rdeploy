@@ -232,6 +232,17 @@ def _k8s_dict(obj):
     return ret
 
 
+def retag_image(image: str, tag: str) -> str:
+    """
+    `image` with its tag replaced by `tag`, dropping any `@digest` (which
+    pins the old image) and leaving a registry port alone.
+    """
+    name = image.split('@', 1)[0]
+    if ':' in name.rsplit('/', 1)[-1]:
+        name = name.rsplit(':', 1)[0]
+    return f'{name}:{tag}'
+
+
 def management_pod_overrides(deployment, cmd: str = "", tag: str = "") -> dict:
     """
     The `kubectl run --overrides` pod spec for a one-off management pod
@@ -244,7 +255,8 @@ def management_pod_overrides(deployment, cmd: str = "", tag: str = "") -> dict:
     turns into env vars before it execs the command. The pod then also gets
     the container's volume mounts, the volumes they use (the Secret Manager
     CSI volume and the loader's ConfigMap), the service account (Workload
-    Identity), node selector and tolerations, and the command is prefixed
+    Identity), node selector, tolerations, affinity and security contexts,
+    so it runs where and as the service does, and the command is prefixed
     with the loader the annotation names.
     """
     from kubernetes.client.models import V1Container
@@ -256,7 +268,7 @@ def management_pod_overrides(deployment, cmd: str = "", tag: str = "") -> dict:
 
     image = container_v1.image
     if tag:
-        image = f'{image.rsplit(":", 1)[0]}:{tag}'
+        image = retag_image(image, tag)
 
     command = cmd.split()
     if entrypoint:
@@ -268,6 +280,8 @@ def management_pod_overrides(deployment, cmd: str = "", tag: str = "") -> dict:
     if entrypoint:
         container.volume_mounts = container_v1.volume_mounts
         container.working_dir = container_v1.working_dir
+        if container_v1.security_context and _k8s_dict(container_v1.security_context):
+            container.security_context = container_v1.security_context
 
     overrides = dict(spec=dict(containers=[_k8s_dict(container)]))
 
@@ -288,6 +302,12 @@ def management_pod_overrides(deployment, cmd: str = "", tag: str = "") -> dict:
             overrides["spec"]["nodeSelector"] = pod_spec.node_selector
         if pod_spec.tolerations:
             overrides["spec"]["tolerations"] = [_k8s_dict(t) for t in pod_spec.tolerations]
+        if pod_spec.affinity:
+            overrides["spec"]["affinity"] = _k8s_dict(pod_spec.affinity)
+        if pod_spec.security_context:
+            security_context = _k8s_dict(pod_spec.security_context)
+            if security_context:
+                overrides["spec"]["securityContext"] = security_context
 
     return overrides
 
