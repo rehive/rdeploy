@@ -1,4 +1,4 @@
-Version 0.9.3, unreleased
+Version 0.9.3, 2026-12-17
 ===============================
 - `rdeploy manage` and `rdeploy shell` work on services that read their
   secrets from Secret Manager. When the web Deployment has the
