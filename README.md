@@ -220,6 +220,16 @@ version. Otherwise new pods would wait in `ContainerCreating` until the atomic
 upgrade times out. `--no-secret-check` skips it, for example if you can add
 versions but not list them.
 
+### `manage` and `shell`
+
+`rdeploy manage` and `rdeploy shell` read the web Deployment's
+`rehive.com/entrypoint` annotation, which the chart sets with Secret Manager
+on. The management pod then gets the Deployment's service account, node
+selector, tolerations, affinity, security contexts and secret volumes, and its command runs through that
+loader (for example `/opt/rehive/bin/with-secrets python manage.py migrate`),
+so it has the same secrets as the service. A plain `kubectl exec` skips the
+loader: prefix the command with it yourself.
+
 ### Moving from Kubernetes Secrets
 
 `rdeploy secret migrate` copies each key's value from the namespace's

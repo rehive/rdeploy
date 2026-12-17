@@ -203,10 +203,118 @@ def decode_data_value(encoded_value):
         return decoded_value
 
 
+ENTRYPOINT_ANNOTATION = 'rehive.com/entrypoint'
+
+
+def _k8s_dict(obj):
+    """
+    A kubernetes client model as the camelCase dict the API takes, without
+    the fields that are None.
+    """
+    if not hasattr(obj, 'to_dict'):
+        return obj
+    obj_dict = obj.to_dict()
+    ret = dict()
+    for key, value in obj_dict.items():
+        attrib = getattr(obj, key)
+        if attrib is None:
+            # Don't patch with null values
+            continue
+
+        if isinstance(attrib, (str, int, float, bool)):
+            ret[obj.attribute_map[key]] = value
+        elif isinstance(attrib, list):
+            ret[obj.attribute_map[key]] = [_k8s_dict(a) for a in attrib]
+        elif isinstance(attrib, dict):
+            ret[obj.attribute_map[key]] = {k: _k8s_dict(v) for k, v in attrib.items()}
+        else:
+            ret[obj.attribute_map[key]] = _k8s_dict(attrib)
+    return ret
+
+
+def retag_image(image: str, tag: str) -> str:
+    """
+    `image` with its tag replaced by `tag`, dropping any `@digest` (which
+    pins the old image) and leaving a registry port alone.
+    """
+    name = image.split('@', 1)[0]
+    if ':' in name.rsplit('/', 1)[-1]:
+        name = name.rsplit(':', 1)[0]
+    return f'{name}:{tag}'
+
+
+def management_pod_overrides(deployment, cmd: str = "", tag: str = "") -> dict:
+    """
+    The `kubectl run --overrides` pod spec for a one-off management pod
+    built from a Deployment's first container.
+
+    A plain Deployment gives a container with its image, env and envFrom.
+
+    A Deployment annotated `rehive.com/entrypoint` (the rehive-service
+    chart with Secret Manager on) reads its secrets from files that a loader
+    turns into env vars before it execs the command. The pod then also gets
+    the container's volume mounts, the volumes they use (the Secret Manager
+    CSI volume and the loader's ConfigMap), the service account (Workload
+    Identity), node selector, tolerations, affinity and security contexts,
+    so it runs where and as the service does, and the command is prefixed
+    with the loader the annotation names.
+    """
+    from kubernetes.client.models import V1Container
+
+    pod_spec = deployment.spec.template.spec
+    container_v1 = pod_spec.containers[0]
+    annotations = deployment.metadata.annotations or {}
+    entrypoint = annotations.get(ENTRYPOINT_ANNOTATION)
+
+    image = container_v1.image
+    if tag:
+        image = retag_image(image, tag)
+
+    command = cmd.split()
+    if entrypoint:
+        command = [entrypoint] + command
+
+    container = V1Container(env_from=container_v1.env_from, env=container_v1.env,
+                            image=image, command=command, args=[],
+                            name="management", stdin=True, tty=True)
+    if entrypoint:
+        container.volume_mounts = container_v1.volume_mounts
+        container.working_dir = container_v1.working_dir
+        if container_v1.security_context and _k8s_dict(container_v1.security_context):
+            container.security_context = container_v1.security_context
+
+    overrides = dict(spec=dict(containers=[_k8s_dict(container)]))
+
+    image_pull_secrets = pod_spec.image_pull_secrets
+    if image_pull_secrets:
+        overrides["spec"]["imagePullSecrets"] = [_k8s_dict(image_pull_secrets[0])]
+    else:
+        print('image_pull_secrets does not exist and its ok, carrying on.')
+
+    if entrypoint:
+        mounted = {m.name for m in container_v1.volume_mounts or []}
+        volumes = [v for v in pod_spec.volumes or [] if v.name in mounted]
+        if volumes:
+            overrides["spec"]["volumes"] = [_k8s_dict(v) for v in volumes]
+        if pod_spec.service_account_name:
+            overrides["spec"]["serviceAccountName"] = pod_spec.service_account_name
+        if pod_spec.node_selector:
+            overrides["spec"]["nodeSelector"] = pod_spec.node_selector
+        if pod_spec.tolerations:
+            overrides["spec"]["tolerations"] = [_k8s_dict(t) for t in pod_spec.tolerations]
+        if pod_spec.affinity:
+            overrides["spec"]["affinity"] = _k8s_dict(pod_spec.affinity)
+        if pod_spec.security_context:
+            security_context = _k8s_dict(pod_spec.security_context)
+            if security_context:
+                overrides["spec"]["securityContext"] = security_context
+
+    return overrides
+
+
 def build_management_cmd(config_dict: dict, cmd: str = "", tag: str = "",
                          kube_context: str = None) -> str:
     from kubernetes import client, config
-    from kubernetes.client.models import V1Container
     from kubernetes.client.rest import ApiException
     from kubernetes.config.kube_config import KubeConfigMerger, KubeConfigLoader, KUBE_CONFIG_DEFAULT_LOCATION
     from kubernetes.config.config_exception import ConfigException
@@ -239,60 +347,8 @@ def build_management_cmd(config_dict: dict, cmd: str = "", tag: str = "",
     except ApiException as e:
        raise ExecuteError('AppsV1Api deployment not installed')
 
-    container_v1 = deployment.spec.template.spec.containers[0]
-    image_pull_secrets = None
-
-    try:
-        image_pull_secrets = deployment.spec.template.spec.image_pull_secrets[0]
-    except ApiException as e:
-        raise ExecuteError('Exception when calling AppsV1Api->image_pull_secret \n')
-    except TypeError as e:
-        print(f'image_pull_secrets does not exist and its ok, carrying on. Info: {e}')
-        pass
-
-    if tag:
-        image_tag = container_v1.image.rsplit(':',1)[0]
-        image_tag = f'{image_tag}:{tag}'
-        container = V1Container(env_from=container_v1.env_from, env=container_v1.env,
-                                image=image_tag, command=cmd.split(), args=[],
-                                name="management", stdin=True, tty=True)
-    else:
-        container = V1Container(env_from=container_v1.env_from, env=container_v1.env,
-                                image=container_v1.image, command=cmd.split(), args=[],
-                                name="management", stdin=True, tty=True)
-
-
-    def create_dict_json_attributes(obj):
-        if not hasattr(obj, 'to_dict'):
-            return obj
-        obj_dict = obj.to_dict()
-        ret = dict()
-        for key, value in obj_dict.items():
-            attrib = getattr(obj, key)
-            if attrib is None:
-                # Don't patch with null values
-                continue
-
-            if isinstance(attrib, str) \
-                    or isinstance(attrib, int) \
-                    or isinstance(attrib, float) \
-                    or isinstance(attrib, bool):
-                ret[obj.attribute_map[key]] = value
-            elif isinstance(attrib, list):
-                ret[obj.attribute_map[key]] = [create_dict_json_attributes(a) for a in attrib]
-            else:
-                ret[obj.attribute_map[key]] = create_dict_json_attributes(attrib)
-        return ret
-
-    # Convert V1_k8s_object to dictionary
-    container_dict = create_dict_json_attributes(container)
-    # Create dictionary
-    overrides = dict(spec=dict(containers=[container_dict]))
-
-    if image_pull_secrets:
-        image_p_s_dict = create_dict_json_attributes(image_pull_secrets)
-        overrides["spec"]["imagePullSecrets"] = [image_p_s_dict]
-
+    overrides = management_pod_overrides(deployment, cmd, tag)
+    image = overrides['spec']['containers'][0]['image']
     overrides_str = dumps(overrides)
 
     # Name the context and namespace explicitly, so the pod is created next to
@@ -304,6 +360,6 @@ def build_management_cmd(config_dict: dict, cmd: str = "", tag: str = "",
     target += f'--namespace {shlex.quote(config_dict["namespace"])} '
 
     return f'kubectl {target}run management --rm --tty=true --stdin=true '\
-        f'--image={container.image} '\
-        f'--overrides=\'{overrides_str}\' '\
+        f'--image={image} '\
+        f'--overrides={shlex.quote(overrides_str)} '\
         f'--output yaml --command -- \'\''
