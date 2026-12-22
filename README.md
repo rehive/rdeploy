@@ -29,6 +29,15 @@ rdeploy git-release patch
 
 ## Commands
 
+`rdeploy <command> --help` (or `-h`) shows a command's arguments and options
+and does nothing else, wherever it is on the line. An option the command
+doesn't have is an error.
+
+`helm`, `manage` and `compose` pass their command on to the other tool as one
+quoted argument, options included: `rdeploy manage staging "migrate --plan"`.
+A bare `--help` still shows rdeploy's own help; for the other tool's, use
+`rdeploy manage staging help`.
+
 | Command | Description |
 |---------|-------------|
 | `set-project` | Set the active GCP project |
@@ -205,7 +214,8 @@ rdeploy secret restart staging           # pods read the new values
 ```
 
 `rdeploy secret <action>` is short for invoke's `rdeploy secret.<action>`;
-`rdeploy --help secret.set` shows each command's options.
+`rdeploy secret --help` lists the actions and `rdeploy secret set --help` shows
+one's options.
 
 `set` creates the secret if it's missing (labelled `env`, `service` and
 `managed-by=rdeploy`) and adds a version. Values never go on the command line,
