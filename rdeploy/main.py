@@ -1,11 +1,19 @@
+import re
 import shlex
 import sys
 from importlib.metadata import version as get_version
 
-from invoke import Argument, Collection, Program
+from invoke import Argument, Collection, ParseError, Program
 
 import rdeploy
 from rdeploy import gitops, release, secret_manager
+
+HELP_FLAGS = ('--help', '-h')
+OPTION = re.compile(r'-+[A-Za-z]\S*')
+
+# Arguments handed to another tool as they are, so they may be an option of
+# that tool: `rdeploy manage staging --version`.
+PASS_THROUGH = {('helm', 'command'), ('manage', 'cmd'), ('compose', 'cmd')}
 
 
 def _split(argv):
@@ -18,7 +26,7 @@ def _split(argv):
 def secret_argv(argv):
     """
     Let `rdeploy secret <action> ...` stand for invoke's
-    `rdeploy secret.<action> ...`.
+    `rdeploy secret.<action> ...`. Help on `secret` itself lists the actions.
     """
     argv, ddash = _split(argv)
     i = _command_index(argv, ddash)
@@ -26,6 +34,8 @@ def secret_argv(argv):
         return argv
     if i + 1 < ddash and argv[i + 1] in secret_manager.ACTIONS:
         return argv[:i] + ['secret.' + argv[i + 1]] + argv[i + 2:]
+    if (argv[i + 1] if i + 1 < ddash else argv[i - 1]) in HELP_FLAGS:
+        return [argv[0], '--list', 'secret']
     return argv
 
 
@@ -84,6 +94,48 @@ class MainProgram(Program):
             Argument(names=('project', 'n'), help="The project/package name being build"),
         ]
         return core_args + extra_args
+
+    def parse_tasks(self):
+        """
+        Invoke takes any word as the value of an argument that still needs
+        one, options included: `secret restart --help` would restart a config
+        called `--help`, and `upgrade staging --typo` deploy the tag `--typo`.
+        Show the help, or stop, instead.
+        """
+        try:
+            super(MainProgram, self).parse_tasks()
+        except ParseError as e:
+            self.check_swallowed_options([e.context] if e.context else [])
+            if not self.args.help.value:
+                raise
+        else:
+            self.check_swallowed_options([self.core[0]] + list(self.tasks))
+
+    def check_swallowed_options(self, contexts):
+        argv, ddash = _split(self.argv)
+        swallowed = []
+        for context in contexts:
+            for arg in context.args.values():
+                values = arg.value if isinstance(arg.value, list) else [arg.value]
+                for value in values:
+                    if not isinstance(value, str) or not OPTION.fullmatch(value):
+                        continue
+                    # `--flag=--value` is explicit, so it's allowed.
+                    if arg.positional or value in argv[1:ddash]:
+                        swallowed.append((context, arg, value))
+
+        for context, arg, value in swallowed:
+            if value in HELP_FLAGS:
+                # parse_cleanup prints it and exits
+                self.args.help.set_value(context.name or True, cast=False)
+                return
+        for context, arg, value in swallowed:
+            if (context.name, arg.name) in PASS_THROUGH:
+                continue
+            command = ' '.join(filter(None, [self.binary, context.name]))
+            raise ParseError(
+                "Got the option {!r} where a value for '{}' was expected."
+                " See `{} --help`.".format(value, arg.name, command), context)
 
     def run(self, argv=None, exit=True):
         return super(MainProgram, self).run(

@@ -1,3 +1,22 @@
+Version 0.9.4, unreleased
+===============================
+- `--help` and `-h` after a command print its help and do nothing else.
+  Before, a command that still needed an argument took `--help` as that
+  argument and ran: `rdeploy secret restart --help` looked for a config
+  called `--help`, and `rdeploy upgrade staging --help` would have deployed
+  the tag `--help`. The same went for `--help` after an option that takes a
+  value.
+- An option the command doesn't have is an error there too, instead of
+  becoming the missing argument: `rdeploy upgrade staging --typo` would have
+  deployed the tag `--typo`. A value that does start with a dash can be
+  given as `--option=--value`.
+- `rdeploy helm`, `manage` and `compose` still pass options to the other tool
+  (`rdeploy manage staging --version`), except a bare `--help` or `-h`, which
+  shows rdeploy's help. Use `rdeploy manage staging help` for the other
+  tool's.
+- `rdeploy secret --help` lists the secret commands.
+
+----
 Version 0.9.3, 2026-12-17
 ===============================
 - `rdeploy manage` and `rdeploy shell` work on services that read their
