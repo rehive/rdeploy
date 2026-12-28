@@ -40,7 +40,7 @@ from rdeploy.release import GithubError, ReleaseError, _clean
 
 POLL_SECONDS = 15
 DEFAULT_TIMEOUT_MINUTES = 60
-# How long to wait for a CI run or a release pull request to appear before
+# How long there can be neither a CI run nor a release pull request before
 # deciding nothing is on its way.
 GRACE_SECONDS = 180
 FAILED = ('failure', 'cancelled', 'timed_out', 'startup_failure', 'action_required')
@@ -248,6 +248,7 @@ def wait_for_source(source, timeout_minutes=DEFAULT_TIMEOUT_MINUTES, sleep=time.
     start = clock()
     waited = False
     shown = None
+    shown_at = 0
     awake = None
     try:
         while True:
@@ -271,13 +272,15 @@ def wait_for_source(source, timeout_minutes=DEFAULT_TIMEOUT_MINUTES, sleep=time.
                         repo=source.settings.repo))
                 awake = _keep_awake()
                 waited = True
-            if state.line.startswith('Waiting for the release PR') and elapsed > GRACE_SECONDS:
-                raise ReleaseError('Not tagging: no CI run is going and there is no release PR'
-                                   ' for {0}, so nothing is on its way. Check the service\'s CI,'
-                                   ' or release what is there now with --no-wait.'.format(target[:12]))
             if state.line != shown:
                 out('  ' + state.line)
                 shown = state.line
+                shown_at = elapsed
+            if (state.line.startswith('Waiting for the release PR')
+                    and elapsed - shown_at > GRACE_SECONDS):
+                raise ReleaseError('Not tagging: no CI run is going and there is no release PR'
+                                   ' for {0}, so nothing is on its way. Check the service\'s CI,'
+                                   ' or release what is there now with --no-wait.'.format(target[:12]))
             sleep(POLL_SECONDS)
     finally:
         if awake:
