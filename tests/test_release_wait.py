@@ -83,8 +83,8 @@ class Clock:
         return self.now
 
 
-def run_wait(api, timeout=60):
-    clock = Clock()
+def run_wait(api, timeout=60, clock=None):
+    clock = clock or Clock()
     lines = []
     waited = release_wait.wait_for_source(source(api), timeout, sleep=clock.sleep, clock=clock,
                                           out=lines.append)
@@ -195,6 +195,47 @@ class TestWait:
         api.heads = [HEAD, NEWER]
         with pytest.raises(ReleaseError, match='for cccccccccccc'):
             run_wait(api)
+
+
+class TestGrace:
+    """The grace period runs from when nothing was first on its way, not from the start."""
+    LONG = release_wait.GRACE_SECONDS // release_wait.POLL_SECONDS + 5  # polls, past the grace
+
+    def api(self, *stages):
+        """Goes through (stage, polls) in order and stays on the last: 'ci', 'nothing' or 'arrived'."""
+        polls = [stage for stage, count in stages for _ in range(count)]
+        now = {}
+
+        def tag():
+            now['stage'] = polls.pop(0) if len(polls) > 1 else polls[0]
+            return (HEAD[:12] if now['stage'] == 'arrived' else OLD[:12]) + DIGEST
+
+        def runs():
+            return [('Build', 'in_progress', None) if now['stage'] == 'ci'
+                    else ('Build', 'completed', 'success')]
+
+        return FakeGithub(tag, runs=runs)
+
+    def test_a_gap_after_a_long_ci_run_is_fine(self):
+        api = self.api(('ci', self.LONG), ('nothing', 1), ('arrived', 1))
+        waited, lines, clock = run_wait(api)
+        assert waited and clock.sleeps == self.LONG + 1
+        assert lines[-2:] == ['  Waiting for the release PR for {0}'.format(HEAD[:12]),
+                              'example-service {0} is in my-org/gitops-production.'.format(HEAD[:12])]
+
+    @pytest.mark.parametrize('ci_polls', [0, LONG])
+    def test_nothing_on_its_way_stops_once_the_grace_is_over(self, ci_polls):
+        clock = Clock()
+        with pytest.raises(ReleaseError, match='nothing is on its way'):
+            run_wait(self.api(('ci', ci_polls), ('nothing', 1)), clock=clock)
+        nothing_for = clock.now - ci_polls * release_wait.POLL_SECONDS
+        assert 0 < nothing_for - release_wait.GRACE_SECONDS <= release_wait.POLL_SECONDS
+
+    def test_starts_again_when_ci_does(self):
+        almost = release_wait.GRACE_SECONDS // release_wait.POLL_SECONDS
+        api = self.api(('nothing', almost), ('ci', 1), ('nothing', almost), ('arrived', 1))
+        waited, _, clock = run_wait(api)
+        assert waited and clock.sleeps == 2 * almost + 1
 
 
 class TestCheckSource:
