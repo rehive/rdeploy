@@ -1,3 +1,10 @@
+Version 0.9.5, 2026-12-28
+===============================
+- `rdeploy release` no longer stops with "no CI run is going and there is no
+  release PR" after a CI run longer than three minutes. It counts the three
+  minutes from when nothing was first on its way, not from the start of the
+  wait.
+
 Version 0.9.4, 2026-12-22
 ===============================
 - `--help` and `-h` after a command print its help and do nothing else.
