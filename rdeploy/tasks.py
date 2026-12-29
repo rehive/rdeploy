@@ -846,8 +846,9 @@ def manage(ctx, config, cmd, tag=None):
     if hint:
         print(hint)
     context, _ = get_kube_target(settings_dict, config_dict)
-    management_cmd = build_management_cmd(config_dict, f'python manage.py {cmd}', tag,
-                                          kube_context=context)
+    management_cmd = build_management_cmd(
+        config_dict, f'python manage.py {cmd}', tag, kube_context=context,
+        interactive=sys.stdin.isatty() and sys.stdout.isatty())
     _run_interactive(management_cmd)
 
 
