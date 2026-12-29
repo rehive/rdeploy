@@ -1,3 +1,12 @@
+Unreleased
+===============================
+- `rdeploy.yaml` and Helm values files are read with YAML's safe loader.
+  Before, a file with `!!python/...` tags could run code when rdeploy read
+  it, so running rdeploy in a repo you don't trust wasn't safe.
+- `rdeploy helm-setup` checks the Helm download against the SHA-256 checksum
+  Helm publishes for it, and stops before extracting it if they differ.
+
+----
 Version 0.9.5, 2026-12-28
 ===============================
 - `rdeploy release` no longer stops with "no CI run is going and there is no

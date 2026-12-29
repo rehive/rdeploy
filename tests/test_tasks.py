@@ -1,3 +1,5 @@
+import hashlib
+import io
 import json
 import os
 import tempfile
@@ -288,8 +290,21 @@ class TestCreateNamespace:
 
 
 class TestHelmSetup:
-    # The download and extraction are mocked so nothing is fetched or
-    # written to disk.
+    # The downloads and extraction are mocked so nothing is fetched or
+    # extracted.
+    ARCHIVE = b'helm archive'
+
+    @pytest.fixture
+    def archive(self, tmp_path):
+        path = tmp_path / 'helm.tgz'
+        path.write_bytes(self.ARCHIVE)
+        return str(path)
+
+    @staticmethod
+    def checksum(content):
+        # Helm's .sha256 files hold the bare hash, with or without a newline.
+        return io.BytesIO(hashlib.sha256(content).hexdigest().encode() + b'\n')
+
     @staticmethod
     def settings():
         return {
@@ -308,32 +323,37 @@ class TestHelmSetup:
         ("linux", "aarch64", "linux-arm64"),
         ("linux", "x86_64", "linux-amd64"),
     ])
-    def test_download_url_matches_helm_bin(self, mock_ctx, sys_platform, machine, os_string):
+    def test_download_url_matches_helm_bin(self, mock_ctx, archive, sys_platform, machine, os_string):
         mock_ctx.run.return_value = MagicMock(failed=False)
         with patch('rdeploy.tasks.get_settings', return_value=self.settings()), \
                 patch('rdeploy.utils.platform', sys_platform), \
                 patch('rdeploy.tasks.sys.platform', sys_platform), \
                 patch('rdeploy.utils.py_platform.machine', return_value=machine), \
-                patch('rdeploy.tasks.urllib.request.urlretrieve', return_value=('/tmp/helm.tgz', None)) as mock_retrieve, \
+                patch('rdeploy.tasks.urllib.request.urlretrieve', return_value=(archive, None)) as mock_retrieve, \
+                patch('rdeploy.tasks.urllib.request.urlopen',
+                      return_value=self.checksum(self.ARCHIVE)) as mock_urlopen, \
                 patch('rdeploy.tasks.tarfile.open') as mock_tar_open:
             helm_setup(mock_ctx, 'staging')
 
         mock_retrieve.assert_called_once_with(
             'https://get.helm.sh/helm-v3.12.0-{}.tar.gz'.format(os_string), filename=None)
+        mock_urlopen.assert_called_once_with(
+            'https://get.helm.sh/helm-v3.12.0-{}.tar.gz.sha256'.format(os_string))
         mock_tar_open.return_value.extractall.assert_called_once_with('./opt/helm-v3.12.0')
         version_call = mock_ctx.run.call_args_list[0][0][0]
         assert version_call == 'opt/helm-v3.12.0/{}/helm version'.format(os_string)
         repo_call = mock_ctx.run.call_args_list[1][0][0]
         assert repo_call.startswith('opt/helm-v3.12.0/{}/helm '.format(os_string))
 
-    def test_fails_when_binary_cannot_run(self, mock_ctx, capsys):
+    def test_fails_when_binary_cannot_run(self, mock_ctx, archive, capsys):
         mock_ctx.run.return_value = MagicMock(
             failed=True, stdout='', stderr='bash: opt/helm-v3.12.0/darwin-amd64/helm: Bad CPU type in executable\n')
         with patch('rdeploy.tasks.get_settings', return_value=self.settings()), \
                 patch('rdeploy.utils.platform', 'darwin'), \
                 patch('rdeploy.tasks.sys.platform', 'darwin'), \
                 patch('rdeploy.utils.py_platform.machine', return_value='x86_64'), \
-                patch('rdeploy.tasks.urllib.request.urlretrieve', return_value=('/tmp/helm.tgz', None)), \
+                patch('rdeploy.tasks.urllib.request.urlretrieve', return_value=(archive, None)), \
+                patch('rdeploy.tasks.urllib.request.urlopen', return_value=self.checksum(self.ARCHIVE)), \
                 patch('rdeploy.tasks.tarfile.open'):
             with pytest.raises(ExecuteError, match='Bad CPU type'):
                 helm_setup(mock_ctx, 'staging')
@@ -341,6 +361,20 @@ class TestHelmSetup:
         # Stops before adding repos and never reports success.
         mock_ctx.run.assert_called_once()
         assert 'Successfully installed' not in capsys.readouterr().out
+
+    def test_checksum_mismatch_extracts_nothing(self, mock_ctx, archive):
+        with patch('rdeploy.tasks.get_settings', return_value=self.settings()), \
+                patch('rdeploy.utils.platform', 'linux'), \
+                patch('rdeploy.tasks.sys.platform', 'linux'), \
+                patch('rdeploy.utils.py_platform.machine', return_value='x86_64'), \
+                patch('rdeploy.tasks.urllib.request.urlretrieve', return_value=(archive, None)), \
+                patch('rdeploy.tasks.urllib.request.urlopen', return_value=self.checksum(b'other')), \
+                patch('rdeploy.tasks.tarfile.open') as mock_tar_open:
+            with pytest.raises(ExecuteError, match='Checksum mismatch'):
+                helm_setup(mock_ctx, 'staging')
+
+        mock_tar_open.assert_not_called()
+        mock_ctx.run.assert_not_called()
 
 
 class TestUpgrade:

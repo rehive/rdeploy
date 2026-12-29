@@ -84,6 +84,14 @@ class TestGetSettings:
         with pytest.raises(FileNotFoundError):
             get_settings("/nonexistent/rdeploy.yaml")
 
+    def test_python_tags_do_not_run_code(self, tmp_path):
+        marker = tmp_path / "ran"
+        config_file = tmp_path / "rdeploy.yaml"
+        config_file.write_text(f'version: !!python/object/apply:os.mkdir ["{marker}"]\n')
+        with pytest.raises(yaml.YAMLError):
+            get_settings(str(config_file))
+        assert not marker.exists()
+
 
 class TestGetHelmBin:
     def test_system_helm(self):
