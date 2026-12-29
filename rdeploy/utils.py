@@ -9,10 +9,11 @@ import platform as py_platform
 from packaging import version
 
 
+# The safe loader: the plain one runs code named by `!!python/...` tags.
 try:
-    from yaml import CLoader as Loader
+    from yaml import CSafeLoader as Loader
 except ImportError:
-    from yaml import Loader
+    from yaml import SafeLoader as Loader
 from sys import platform
 
 from invoke.exceptions import ParseError

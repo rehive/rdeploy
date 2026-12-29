@@ -18,7 +18,7 @@ import re
 from packaging import version
 from rdeploy.exceptions import ReleaseError, ExecuteError
 from rdeploy import gke_auth
-from rdeploy.helm_chart import fetch_chart, ChartFetchError
+from rdeploy.helm_chart import fetch_chart, sha256_file, ChartFetchError
 from rdeploy.secret_manager import check_before_release
 from rdeploy.gitops import flux_hint
 
@@ -743,6 +743,16 @@ def helm(ctx, config, command):
             echo=True)
 
 
+def verify_helm_archive(path, url):
+    """Raise unless the archive matches the checksum Helm publishes next to it."""
+    with urllib.request.urlopen(url + '.sha256') as response:
+        expected = response.read().decode().strip()
+    actual = sha256_file(path).split(':', 1)[1]
+    if actual != expected:
+        raise ExecuteError('Checksum mismatch for {url}: expected {expected}, got {actual}.'.format(
+            url=url, expected=expected, actual=actual))
+
+
 @task
 def helm_setup(ctx, config):
     """Download and configure a local Helm binary"""
@@ -768,6 +778,7 @@ def helm_setup(ctx, config):
     url = 'https://get.helm.sh/helm-v{version}-{os_string}.tar.gz'.format(version=helm_version,
                                                                           os_string=os_string)
     file_tmp = urllib.request.urlretrieve(url, filename=None)[0]
+    verify_helm_archive(file_tmp, url)
     tar = archive_tool.open(file_tmp)
     tar.extractall('./opt/helm-v{version}'.format(version=helm_version))
 
