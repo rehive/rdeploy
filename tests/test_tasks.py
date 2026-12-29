@@ -825,12 +825,24 @@ class TestInteractiveCommands:
         run.assert_called_once_with('kubectl run management', shell=True)
         mock_ctx.run.assert_not_called()
 
-    def test_manage_runs_the_management_command(self, mock_ctx, sample_settings_v3):
-        build, run = self._run(
-            manage, sample_settings_v3, mock_ctx, 'staging', 'migrate')
+    @pytest.mark.parametrize('stdin_tty, stdout_tty, interactive', [
+        (False, False, False), (True, False, False), (False, True, False), (True, True, True),
+    ])
+    def test_manage_runs_the_management_command(self, mock_ctx, sample_settings_v3,
+                                               stdin_tty, stdout_tty, interactive):
+        with patch('sys.stdin.isatty', return_value=stdin_tty), \
+                patch('sys.stdout.isatty', return_value=stdout_tty):
+            build, run = self._run(
+                manage, sample_settings_v3, mock_ctx, 'staging', 'migrate')
         assert build.call_args[0][1] == 'python manage.py migrate'
+        assert build.call_args[1]['interactive'] is interactive
         run.assert_called_once_with('kubectl run management', shell=True)
         mock_ctx.run.assert_not_called()
+
+    def test_manage_propagates_kubectl_failure(self, mock_ctx, sample_settings_v3):
+        with pytest.raises(SystemExit) as exc:
+            self._run(manage, sample_settings_v3, mock_ctx, 'staging', 'migrate', returncode=7)
+        assert exc.value.code == 7
 
     def test_exit_code_is_propagated(self, mock_ctx, sample_settings_v3):
         with pytest.raises(SystemExit) as exc:

@@ -243,7 +243,8 @@ def retag_image(image: str, tag: str) -> str:
     return f'{name}:{tag}'
 
 
-def management_pod_overrides(deployment, cmd: str = "", tag: str = "") -> dict:
+def management_pod_overrides(deployment, cmd: str = "", tag: str = "",
+                             interactive: bool = True) -> dict:
     """
     The `kubectl run --overrides` pod spec for a one-off management pod
     built from a Deployment's first container.
@@ -270,13 +271,16 @@ def management_pod_overrides(deployment, cmd: str = "", tag: str = "") -> dict:
     if tag:
         image = retag_image(image, tag)
 
-    command = cmd.split()
+    try:
+        command = shlex.split(cmd)
+    except ValueError as e:
+        raise ParseError(f'Invalid management command: {e}') from e
     if entrypoint:
         command = [entrypoint] + command
 
     container = V1Container(env_from=container_v1.env_from, env=container_v1.env,
                             image=image, command=command, args=[],
-                            name="management", stdin=True, tty=True)
+                            name="management", stdin=interactive, tty=interactive)
     if entrypoint:
         container.volume_mounts = container_v1.volume_mounts
         container.working_dir = container_v1.working_dir
@@ -313,7 +317,7 @@ def management_pod_overrides(deployment, cmd: str = "", tag: str = "") -> dict:
 
 
 def build_management_cmd(config_dict: dict, cmd: str = "", tag: str = "",
-                         kube_context: str = None) -> str:
+                         kube_context: str = None, interactive: bool = True) -> str:
     from kubernetes import client, config
     from kubernetes.client.rest import ApiException
     from kubernetes.config.kube_config import KubeConfigMerger, KubeConfigLoader, KUBE_CONFIG_DEFAULT_LOCATION
@@ -347,7 +351,7 @@ def build_management_cmd(config_dict: dict, cmd: str = "", tag: str = "",
     except ApiException as e:
        raise ExecuteError('AppsV1Api deployment not installed')
 
-    overrides = management_pod_overrides(deployment, cmd, tag)
+    overrides = management_pod_overrides(deployment, cmd, tag, interactive=interactive)
     image = overrides['spec']['containers'][0]['image']
     overrides_str = dumps(overrides)
 
@@ -359,7 +363,8 @@ def build_management_cmd(config_dict: dict, cmd: str = "", tag: str = "",
         target = f'--context {shlex.quote(kube_context)} '
     target += f'--namespace {shlex.quote(config_dict["namespace"])} '
 
-    return f'kubectl {target}run management --rm --tty=true --stdin=true '\
-        f'--image={image} '\
-        f'--overrides={shlex.quote(overrides_str)} '\
-        f'--output yaml --command -- \'\''
+    # With the default restart policy kubectl can detach without waiting
+    # for the command's exit code. Run the command once and wait for it.
+    terminal = '--tty=true --stdin=true ' if interactive else ''
+    return (f'kubectl {target}run management --rm --attach --restart=Never '
+            f'{terminal}--image={image} --overrides={shlex.quote(overrides_str)}')

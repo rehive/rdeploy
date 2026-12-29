@@ -3,6 +3,7 @@ import shlex
 from unittest.mock import patch, MagicMock
 
 import pytest
+from invoke.exceptions import ParseError
 from kubernetes.client.models import (
     V1ConfigMapVolumeSource, V1Container, V1CSIVolumeSource, V1Deployment,
     V1DeploymentSpec, V1EnvVar, V1LabelSelector, V1LocalObjectReference, V1ObjectMeta,
@@ -84,6 +85,22 @@ def secret_manager_deployment():
             )),
         ),
     )
+
+
+class TestManagementArguments:
+    @pytest.mark.parametrize('factory, prefix', [
+        (plain_deployment, []),
+        (secret_manager_deployment, [LOADER]),
+    ])
+    def test_quoted_arguments(self, factory, prefix):
+        cmd = """python manage.py shell -c 'print(1 + 1)' --label "two words" ''"""
+        overrides = management_pod_overrides(factory(), cmd)
+        assert overrides['spec']['containers'][0]['command'] == prefix + [
+            'python', 'manage.py', 'shell', '-c', 'print(1 + 1)', '--label', 'two words', '']
+
+    def test_unmatched_quote(self):
+        with pytest.raises(ParseError, match='Invalid management command'):
+            management_pod_overrides(plain_deployment(), "python manage.py loaddata 'file")
 
 
 class TestPlainDeployment:
@@ -177,7 +194,7 @@ def test_retag_image(image, expected):
 
 
 class TestBuildManagementCmd:
-    def _build(self, deployment, cmd, tag=None):
+    def _build(self, deployment, cmd, tag=None, interactive=False):
         api = MagicMock()
         api.read_namespaced_deployment.return_value = deployment
         with patch('kubernetes.config.load_kube_config'), \
@@ -187,7 +204,7 @@ class TestBuildManagementCmd:
                 patch('kubernetes.client.AppsV1Api', return_value=api):
             result = build_management_cmd(
                 {'project_name': 'example-service', 'namespace': 'example-service-staging'},
-                cmd, tag, kube_context='example-context')
+                cmd, tag, kube_context='example-context', interactive=interactive)
         api.read_namespaced_deployment.assert_called_once_with(
             'example-service', 'example-service-staging', pretty=False)
         return result
@@ -198,12 +215,23 @@ class TestBuildManagementCmd:
 
     def test_plain_command_line(self):
         cmd = self._build(plain_deployment(), 'python manage.py migrate')
-        assert cmd.startswith(
-            'kubectl --context example-context --namespace example-service-staging '
-            'run management --rm --tty=true --stdin=true '
-            f'--image={IMAGE} --overrides=')
-        assert cmd.endswith(" --output yaml --command -- ''")
-        assert 'volumes' not in self._overrides(cmd)['spec']
+        argv = shlex.split(cmd)
+        assert argv[:-1] == [
+            'kubectl', '--context', 'example-context', '--namespace', 'example-service-staging',
+            'run', 'management', '--rm', '--attach', '--restart=Never', f'--image={IMAGE}']
+        spec = self._overrides(cmd)['spec']
+        assert 'volumes' not in spec
+        assert spec['containers'][0]['stdin'] is False
+        assert spec['containers'][0]['tty'] is False
+
+    def test_interactive_shell(self):
+        cmd = self._build(plain_deployment(), '/bin/bash', interactive=True)
+        argv = shlex.split(cmd)
+        assert '--stdin=true' in argv and '--tty=true' in argv
+        assert '--attach' in argv and '--restart=Never' in argv
+        container = self._overrides(cmd)['spec']['containers'][0]
+        assert container['stdin'] is True and container['tty'] is True
+        assert container['command'] == ['/bin/bash']
 
     def test_secret_manager_command_line(self):
         cmd = self._build(secret_manager_deployment(), 'python manage.py check')

@@ -232,6 +232,12 @@ versions but not list them.
 
 ### `manage` and `shell`
 
+Quote the whole management command once for your shell and quote arguments
+with spaces inside it, for example `rdeploy manage staging "loaddata 'seed data.json'"`.
+The command runs once. A nonzero exit code is passed back to the caller.
+`manage` requests a terminal only when both stdin and stdout are terminals,
+so it also works in CI and with redirected output. `shell` stays interactive.
+
 `rdeploy manage` and `rdeploy shell` read the web Deployment's
 `rehive.com/entrypoint` annotation, which the chart sets with Secret Manager
 on. The management pod then gets the Deployment's service account, node
